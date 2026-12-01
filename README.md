@@ -69,6 +69,10 @@ Exposed tools:
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
+## Documentation
+
+- [视频配乐 CLI / MCP 生态调研与实测报告](docs/LANDSCAPE.md) — Sonicmatch、Soundfetch、Music MCP、Tunetank MCP 与 AI 配乐工具实测对比及推荐组合配置。
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

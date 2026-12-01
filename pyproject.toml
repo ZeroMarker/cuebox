@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuebox"
+version = "0.1.0"
+description = "UGC music discovery, variant lineage, and FFmpeg audio cueing CLI & MCP server for AI video editing agents"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+cue = "cuebox.cli:main"
+cue-mcp = "cuebox.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

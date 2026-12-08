@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .audio import analyze_audio, clip_audio
+from .audio import align_start_to_beat, analyze_audio, clip_audio
 from .models import Track
 from .providers import MusicProvider
 from .providers.audius import AudiusProvider
@@ -163,10 +163,12 @@ class CueboxService:
         imported: list[Track] = []
         for track in tracks:
             if analyze and track.local_path:
-                stats = analyze_audio(track.local_path)
+                stats = analyze_audio(track.local_path, bpm=track.bpm)
                 track.lufs = stats["lufs"]
                 track.hook_start = stats["hook_start"]
                 track.hook_end = stats["hook_end"]
+                if track.vocals is None and stats.get("likely_vocal") is not None:
+                    track.vocals = bool(stats["likely_vocal"])
             imported.append(self.store.upsert_track(track))
         return imported
 
@@ -186,27 +188,34 @@ class CueboxService:
         downloaded = provider.download(track, self.media_dir)
         track.local_path = str(downloaded.resolve())
         if analyze:
-            stats = analyze_audio(track.local_path)
+            stats = analyze_audio(track.local_path, bpm=track.bpm)
             track.duration = stats["duration"] or track.duration
             track.lufs = stats["lufs"]
             track.hook_start = stats["hook_start"]
             track.hook_end = stats["hook_end"]
+            if track.vocals is None and stats.get("likely_vocal") is not None:
+                track.vocals = bool(stats["likely_vocal"])
         return self.store.upsert_track(track)
 
-    def analyze(self, target: str, hook_seconds: float = 15.0) -> dict[str, Any]:
+    def analyze(self, target: str, hook_seconds: float = 15.0, bpm: float | None = None) -> dict[str, Any]:
         """Analyze either a local audio file path or a cached/imported track_id."""
         track = self.store.get_track(target)
         file_path = Path(track.local_path) if (track and track.local_path) else Path(target)
         if not file_path.is_file():
             raise FileNotFoundError(f"No local audio file for '{target}'. Run import first.")
-        stats = analyze_audio(file_path, hook_seconds=hook_seconds)
+        eff_bpm = bpm if bpm is not None else (track.bpm if track else None)
+        stats = analyze_audio(file_path, hook_seconds=hook_seconds, bpm=eff_bpm)
         if track:
             track.duration = stats["duration"] or track.duration
             track.lufs = stats["lufs"]
             track.hook_start = stats["hook_start"]
             track.hook_end = stats["hook_end"]
+            if track.vocals is None and stats.get("likely_vocal") is not None:
+                track.vocals = bool(stats["likely_vocal"])
             self.store.upsert_track(track)
             stats["track_id"] = track.id
+            if track.bpm is not None:
+                stats["bpm"] = track.bpm
         return stats
 
     def preview(self, track_id: str) -> dict[str, Any]:
@@ -242,6 +251,8 @@ class CueboxService:
         fade_out: float = 0.0,
         loop: bool = False,
         normalize_lufs: float | None = None,
+        align_beat: bool = False,
+        bpm: float | None = None,
     ) -> dict[str, Any]:
         track = self.store.get_track(target)
         if track and not track.local_path:
@@ -263,7 +274,14 @@ class CueboxService:
                 if clip_duration is None:
                     clip_duration = max(1.0, stats["hook_end"] - stats["hook_start"])
 
-        return clip_audio(
+        beat_offset_used: float | None = None
+        if align_beat:
+            eff_bpm = bpm if bpm is not None else (track.bpm if track else None)
+            if not eff_bpm:
+                raise ValueError("--align-beat requires track BPM or --bpm")
+            clip_start, beat_offset_used = align_start_to_beat(file_path, clip_start, eff_bpm)
+
+        res = clip_audio(
             input_path=file_path,
             output_path=output,
             start=clip_start,
@@ -273,3 +291,7 @@ class CueboxService:
             loop=loop,
             normalize_lufs=normalize_lufs,
         )
+        if beat_offset_used is not None:
+            res["beat_aligned"] = True
+            res["beat_offset_sec"] = beat_offset_used
+        return res

@@ -11,6 +11,10 @@ license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/ZeroMarker/cuebox"
+Repository = "https://github.com/ZeroMarker/cuebox"
+
 [project.scripts]
 cue = "cuebox.cli:main"
 cue-mcp = "cuebox.mcp_server:main"

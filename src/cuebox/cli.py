@@ -52,7 +52,15 @@ def print_obj(obj: dict[str, Any], as_json: bool) -> None:
         print(json.dumps(obj, indent=2, ensure_ascii=False))
         return
     for k, v in obj.items():
-        if v is not None:
+        if v is None:
+            continue
+        if k == "rms_4s_db" and isinstance(v, list):
+            compact = " ".join(f"{int(round(x))}" for x in v[:48])
+            suffix = f" ... ({len(v)} blocks)" if len(v) > 48 else ""
+            print(f"{k}: {compact}{suffix}")
+        elif k == "audit_notes" and isinstance(v, list):
+            print(f"{k}: {'; '.join(str(x) for x in v)}")
+        else:
             print(f"{k}: {v}")
 
 
@@ -99,9 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--no-analyze", action="store_true", help="Skip LUFS/hook analysis during import")
     p_imp.add_argument("--json", action="store_true", dest="cmd_json")
 
-    p_ana = sub.add_parser("analyze", help="Analyze duration, LUFS, true peak, and high-energy hook window")
+    p_ana = sub.add_parser("analyze", help="Analyze duration, LUFS, LRA, true peak, vocals, beat offset, and audit grade")
     p_ana.add_argument("target", help="Track ID or local audio file path")
     p_ana.add_argument("--hook-seconds", type=float, default=15.0)
+    p_ana.add_argument("--bpm", type=float, default=None, help="Override BPM for beat-phase offset estimation")
     p_ana.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_clip = sub.add_parser("clip", help="Trim/loop audio with fade-in/out and optional LUFS normalization")
@@ -114,6 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_clip.add_argument("--fade-out", type=float, default=0.0, help="Fade-out seconds")
     p_clip.add_argument("--loop", action="store_true", help="Loop source audio to fill requested duration")
     p_clip.add_argument("--lufs", type=float, help="Target integrated loudness (e.g. -14)")
+    p_clip.add_argument("--align-beat", action="store_true", help="Snap clip start to detected beat onset phase")
+    p_clip.add_argument("--bpm", type=float, default=None, help="Override BPM when using --align-beat")
     p_clip.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_lib = sub.add_parser("library", help="Browse tracks stored in the local SQLite library")
@@ -165,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
                 track = service.import_track(args.target, analyze=not args.no_analyze)
                 print_tracks([track], as_json)
         elif args.command == "analyze":
-            print_obj(service.analyze(args.target, hook_seconds=args.hook_seconds), as_json)
+            print_obj(service.analyze(args.target, hook_seconds=args.hook_seconds, bpm=args.bpm), as_json)
         elif args.command == "clip":
             result = service.clip(
                 target=args.target,
@@ -177,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
                 fade_out=args.fade_out,
                 loop=args.loop,
                 normalize_lufs=args.lufs,
+                align_beat=args.align_beat,
+                bpm=args.bpm,
             )
             print_obj(result, as_json)
         elif args.command == "library":

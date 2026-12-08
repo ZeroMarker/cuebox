@@ -220,6 +220,41 @@ def _estimate_vocal_presence(path: Path | str, mono_samples: array, sr: int) -> 
     return round(score, 3), likely_vocal
 
 
+def _estimate_spectral_tone(path: Path | str, duration: float) -> tuple[float | None, str | None]:
+    """Estimate spectral brightness via sub (<120 Hz) minus high (>3 kHz) RMS gap on a 60s mid slice."""
+    if duration < 8.0:
+        return None, None
+    start_s = max(0.0, (duration - 60.0) / 2.0)
+    dur_s = min(60.0, duration)
+
+    def _band_db(af: str) -> float:
+        cmd = [
+            "ffmpeg", "-v", "error",
+            "-ss", f"{start_s:.2f}", "-t", f"{dur_s:.2f}",
+            "-i", str(path),
+            "-af", af,
+            "-ac", "1", "-ar", "16000",
+            "-f", "s16le", "pipe:1",
+        ]
+        raw = subprocess.check_output(cmd)
+        s = array("h")
+        s.frombytes(raw)
+        return _rms_db(s, 0, len(s))
+
+    sub_db = _band_db("lowpass=f=120")
+    high_db = _band_db("highpass=f=3000")
+    if sub_db <= -80.0 and high_db <= -80.0:
+        return None, None
+    gap = round(sub_db - high_db, 1)
+    if gap <= 11.5:
+        tone = "bright"
+    elif gap <= 15.0:
+        tone = "balanced"
+    else:
+        tone = "dark"
+    return gap, tone
+
+
 def _suggest_highlight(rms_4s: list[float], hook_start: float, duration: float, target_dur: float = 168.0) -> dict[str, float] | None:
     """For long tracks (>205s), recommend a high-energy highlight window (~168s) containing the hook."""
     if duration <= 205.0 or len(rms_4s) < 12:
@@ -292,6 +327,7 @@ def analyze_audio(
     beat_offset = _estimate_beat_offset(samples, sr=sr, bpm=bpm)
     beat_drift = _estimate_beat_drift(samples, sr=sr, bpm=bpm)
     duration = info["duration"] or (len(samples) / sr)
+    sub_high_gap_db, spectral_tone = _estimate_spectral_tone(path, duration)
     suggested_highlight = _suggest_highlight(rms_4s, hook_start, duration)
 
     # Quality audit grade
@@ -309,6 +345,8 @@ def analyze_audio(
         notes.append(f"flat dynamics (LRA {lra:.1f} LU, contrast {dynamic_contrast_db:.1f} dB)")
     if beat_drift is not None and abs(beat_drift) >= 0.08:
         notes.append(f"beat phase drifts {beat_drift:+.3f}s over track (check exact fractional BPM)")
+    if spectral_tone == "dark" and sub_high_gap_db is not None:
+        notes.append(f"dark/sub-heavy tone (sub-high gap {sub_high_gap_db:.1f} dB; avoid for bright daytime visuals)")
     if likely_vocal:
         notes.append("vocals likely present (use --vocal-bgm when mixing source audio)")
     if not notes:
@@ -327,6 +365,8 @@ def analyze_audio(
         "max_drop_jump_db": max_drop_jump_db,
         "beat_offset_sec": beat_offset,
         "beat_drift_sec": beat_drift,
+        "sub_high_gap_db": sub_high_gap_db,
+        "tone": spectral_tone,
         "vocal_score": vocal_score,
         "likely_vocal": likely_vocal,
         "suggested_highlight": suggested_highlight,

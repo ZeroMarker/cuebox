@@ -163,96 +163,88 @@ def align_start_to_beat(path: Path | str, start: float, bpm: float) -> tuple[flo
     return round(aligned, 3), offset
 
 
-def _estimate_vocal_presence(path: Path | str, mono_samples: array, sr: int) -> tuple[float, bool]:
-    """Estimate vocal presence via mid-band (300-3400 Hz) energy ratio & syllable modulation."""
-    if len(mono_samples) < sr * 10:
-        return 0.0, False
-    # Analyze a representative 60s slice from the middle of the track
-    total_s = len(mono_samples) / sr
-    start_s = max(0.0, (total_s - 60.0) / 2.0)
-    dur_s = min(60.0, total_s)
+def _decode_ebur128_and_mono(path: Path | str, sr: int = 8000) -> tuple[float | None, float | None, float | None, array]:
+    """Single-pass decode: run ebur128=peak=true and emit mono s16le PCM simultaneously."""
+    cmd = [
+        "ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+        "-filter_complex",
+        f"[0:a:0]asplit=2[e][m];[e]ebur128=peak=true[en];[m]aresample={sr},aformat=channel_layouts=mono[mo]",
+        "-map", "[en]", "-f", "null", "-",
+        "-map", "[mo]", "-f", "s16le", "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=True)
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    lufs_m = LUFS_RE.findall(stderr)
+    lra_m = LRA_RE.findall(stderr)
+    peak_m = PEAK_RE.findall(stderr)
+    lufs = float(lufs_m[-1]) if lufs_m else None
+    lra = float(lra_m[-1]) if lra_m else None
+    peak_db = float(peak_m[-1]) if peak_m else None
+    samples = array("h")
+    samples.frombytes(proc.stdout)
+    return lufs, lra, peak_db, samples
 
+
+def _analyze_mid_slice_bands(
+    path: Path | str, mono_samples: array, mono_sr: int, duration: float
+) -> tuple[float, bool, float | None, str | None]:
+    """Single 60s decode emitting 3 bands (mid 300-3400, sub <120, high >3000) for vocal + spectral tone."""
+    if duration < 8.0 or len(mono_samples) < mono_sr * 8:
+        return 0.0, False, None, None
+    start_s = max(0.0, (duration - 60.0) / 2.0)
+    dur_s = min(60.0, duration)
+    band_sr = 16000
     cmd = [
         "ffmpeg", "-v", "error",
         "-ss", f"{start_s:.2f}", "-t", f"{dur_s:.2f}",
         "-i", str(path),
-        "-af", "highpass=f=300,lowpass=f=3400",
-        "-ac", "1", "-ar", str(sr),
-        "-f", "s16le", "pipe:1",
+        "-filter_complex",
+        "[0:a:0]aresample=16000,aformat=channel_layouts=mono,asplit=3[b0][b1][b2];"
+        "[b0]highpass=f=300,lowpass=f=3400[mid];"
+        "[b1]lowpass=f=120[sub];"
+        "[b2]highpass=f=3000[hi];"
+        "[mid][sub][hi]amerge=inputs=3[out]",
+        "-map", "[out]", "-ar", str(band_sr), "-ac", "3", "-f", "s16le", "pipe:1",
     ]
     raw = subprocess.check_output(cmd)
-    mid = array("h")
-    mid.frombytes(raw)
+    inter = array("h")
+    inter.frombytes(raw)
+    n_frames = len(inter) // 3
+    if n_frames < band_sr * 4:
+        return 0.0, False, None, None
 
-    st_idx = int(start_s * sr)
-    en_idx = min(len(mono_samples), st_idx + len(mid))
-    n = min(len(mid), en_idx - st_idx)
-    if n < sr * 4:
-        return 0.0, False
+    mid_ch = inter[0::3]
+    sub_ch = inter[1::3]
+    hi_ch = inter[2::3]
 
-    full_e = 0.0
-    mid_e = 0.0
-    for i in range(n):
-        fv = mono_samples[st_idx + i]
-        mv = mid[i]
-        full_e += fv * fv
-        mid_e += mv * mv
-    if full_e <= 1e-9:
-        return 0.0, False
+    sub_db = _rms_db(sub_ch, 0, len(sub_ch))
+    hi_db = _rms_db(hi_ch, 0, len(hi_ch))
+    gap: float | None = None
+    tone: str | None = None
+    if not (sub_db <= -80.0 and hi_db <= -80.0):
+        gap = round(sub_db - hi_db, 1)
+        tone = "bright" if gap <= 11.5 else ("balanced" if gap <= 15.0 else "dark")
 
-    mid_ratio = math.sqrt(mid_e / full_e)
+    # Compare mid-band energy against full-band mono slice
+    st_idx = int(start_s * mono_sr)
+    en_idx = min(len(mono_samples), st_idx + int(dur_s * mono_sr))
+    full_db = _rms_db(mono_samples, st_idx, en_idx)
+    mid_db = _rms_db(mid_ch, 0, len(mid_ch))
+    if full_db <= -80.0:
+        return 0.0, False, gap, tone
+    mid_ratio = 10.0 ** ((mid_db - full_db) / 20.0)
 
-    # Syllable-rate modulation (250 ms frames): vocals fluctuate more in mid-band than steady pads
-    hop = sr // 4
-    n_f = n // hop
+    hop = band_sr // 4  # 250 ms
+    n_f = len(mid_ch) // hop
     if n_f < 8:
-        return round(mid_ratio, 3), mid_ratio >= 0.42
-    frame_dbs = [_rms_db(mid, i * hop, (i + 1) * hop) for i in range(n_f)]
+        return round(mid_ratio, 3), mid_ratio >= 0.42, gap, tone
+    frame_dbs = [_rms_db(mid_ch, i * hop, (i + 1) * hop) for i in range(n_f)]
     active = [d for d in frame_dbs if d > -45.0]
     if len(active) < 6:
-        return round(mid_ratio, 3), False
-    diffs = [abs(active[i] - active[i - 1]) for i in range(1, len(active))]
-    mod_score = sum(diffs) / len(diffs)
-
-    # Combined heuristic score in [0, 1]
+        return round(mid_ratio, 3), False, gap, tone
+    mod_score = sum(abs(active[i] - active[i - 1]) for i in range(1, len(active))) / (len(active) - 1)
     score = min(1.0, max(0.0, (mid_ratio - 0.15) * 1.4 + max(0.0, mod_score - 1.2) * 0.08))
-    likely_vocal = score >= 0.48
-    return round(score, 3), likely_vocal
-
-
-def _estimate_spectral_tone(path: Path | str, duration: float) -> tuple[float | None, str | None]:
-    """Estimate spectral brightness via sub (<120 Hz) minus high (>3 kHz) RMS gap on a 60s mid slice."""
-    if duration < 8.0:
-        return None, None
-    start_s = max(0.0, (duration - 60.0) / 2.0)
-    dur_s = min(60.0, duration)
-
-    def _band_db(af: str) -> float:
-        cmd = [
-            "ffmpeg", "-v", "error",
-            "-ss", f"{start_s:.2f}", "-t", f"{dur_s:.2f}",
-            "-i", str(path),
-            "-af", af,
-            "-ac", "1", "-ar", "16000",
-            "-f", "s16le", "pipe:1",
-        ]
-        raw = subprocess.check_output(cmd)
-        s = array("h")
-        s.frombytes(raw)
-        return _rms_db(s, 0, len(s))
-
-    sub_db = _band_db("lowpass=f=120")
-    high_db = _band_db("highpass=f=3000")
-    if sub_db <= -80.0 and high_db <= -80.0:
-        return None, None
-    gap = round(sub_db - high_db, 1)
-    if gap <= 11.5:
-        tone = "bright"
-    elif gap <= 15.0:
-        tone = "balanced"
-    else:
-        tone = "dark"
-    return gap, tone
+    return round(score, 3), score >= 0.48, gap, tone
 
 
 def _suggest_highlight(rms_4s: list[float], hook_start: float, duration: float, target_dur: float = 168.0) -> dict[str, float] | None:
@@ -290,22 +282,8 @@ def analyze_audio(
 ) -> dict[str, Any]:
     """Measure duration, LUFS, LRA, true peak, energy profile, vocal likelihood, beat offset, and audit grade."""
     info = probe_audio(path)
-    proc = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    stderr = proc.stderr
-    lufs_matches = LUFS_RE.findall(stderr)
-    lra_matches = LRA_RE.findall(stderr)
-    peak_matches = PEAK_RE.findall(stderr)
-    lufs = float(lufs_matches[-1]) if lufs_matches else None
-    lra = float(lra_matches[-1]) if lra_matches else None
-    peak_db = float(peak_matches[-1]) if peak_matches else None
-
     sr = 8000
-    samples = _decode_mono_s16(path, sr=sr)
+    lufs, lra, peak_db, samples = _decode_ebur128_and_mono(path, sr=sr)
     hook_start, hook_end = _hook_from_samples(samples, sr=sr, window_seconds=hook_seconds)
 
     # 4-second RMS energy profile for section/drop inspection
@@ -323,11 +301,12 @@ def analyze_audio(
         max((rms_4s[i] - rms_4s[i - 1] for i in range(1, len(rms_4s))), default=0.0), 1
     )
 
-    vocal_score, likely_vocal = _estimate_vocal_presence(path, samples, sr=sr)
+    duration = info["duration"] or (len(samples) / sr)
+    vocal_score, likely_vocal, sub_high_gap_db, spectral_tone = _analyze_mid_slice_bands(
+        path, samples, mono_sr=sr, duration=duration
+    )
     beat_offset = _estimate_beat_offset(samples, sr=sr, bpm=bpm)
     beat_drift = _estimate_beat_drift(samples, sr=sr, bpm=bpm)
-    duration = info["duration"] or (len(samples) / sr)
-    sub_high_gap_db, spectral_tone = _estimate_spectral_tone(path, duration)
     suggested_highlight = _suggest_highlight(rms_4s, hook_start, duration)
 
     # Quality audit grade
@@ -412,8 +391,30 @@ def clip_audio(
     if fade_out > 0:
         fade_start = max(0.0, target_dur - fade_out)
         filters.append(f"afade=t=out:st={fade_start:.3f}:d={fade_out:.3f}")
+    applied_gain_db: float | None = None
     if normalize_lufs is not None:
-        filters.append(f"loudnorm=I={normalize_lufs:.1f}:TP=-1.5:LRA=11")
+        # Measure clipped segment loudness first and apply pure static gain to preserve track dynamics
+        probe_cmd: list[str] = ["ffmpeg", "-hide_banner", "-nostats"]
+        if loop:
+            probe_cmd.extend(["-stream_loop", "-1"])
+        if start > 0:
+            probe_cmd.extend(["-ss", f"{start:.3f}"])
+        probe_cmd.extend(["-i", str(src), "-t", f"{target_dur:.3f}"])
+        probe_af = ",".join([*filters, "ebur128=peak=true"]) if filters else "ebur128=peak=true"
+        probe_cmd.extend(["-af", probe_af, "-f", "null", "-"])
+        p_res = subprocess.run(probe_cmd, capture_output=True, text=True, check=True)
+        lufs_m = LUFS_RE.findall(p_res.stderr)
+        peak_m = PEAK_RE.findall(p_res.stderr)
+        if lufs_m:
+            cur_lufs = float(lufs_m[-1])
+            cur_peak = float(peak_m[-1]) if peak_m else 0.0
+            gain_db = round(normalize_lufs - cur_lufs, 2)
+            applied_gain_db = gain_db
+            filters.append(f"volume={gain_db:+.2f}dB")
+            if cur_peak + gain_db > -1.5:
+                filters.append("alimiter=limit=-1.5dB:asc=1")
+        else:
+            filters.append(f"loudnorm=I={normalize_lufs:.1f}:TP=-1.5:LRA=11")
 
     if filters:
         cmd.extend(["-af", ",".join(filters)])
@@ -422,7 +423,7 @@ def clip_audio(
     subprocess.run(cmd, check=True)
 
     out_info = probe_audio(dst)
-    return {
+    res = {
         "input": str(src),
         "output": str(dst),
         "start": start,
@@ -432,3 +433,6 @@ def clip_audio(
         "loop": loop,
         "normalize_lufs": normalize_lufs,
     }
+    if applied_gain_db is not None:
+        res["static_gain_db"] = applied_gain_db
+    return res

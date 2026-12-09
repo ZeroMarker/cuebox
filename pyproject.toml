@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuebox"
-version = "0.1.0"
+version = "0.1.1"
 description = "UGC music discovery, variant lineage, and FFmpeg audio cueing CLI & MCP server for AI video editing agents"
 readme = "README.md"
 license = {text = "MIT"}

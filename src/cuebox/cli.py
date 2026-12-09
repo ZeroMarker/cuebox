@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
@@ -108,7 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_ana = sub.add_parser("analyze", help="Analyze duration, LUFS, LRA, true peak, vocals, beat offset, and audit grade")
-    p_ana.add_argument("target", help="Track ID or local audio file path")
+    p_ana.add_argument("target", nargs="+", help="One or more Track IDs or local audio file paths")
     p_ana.add_argument("--hook-seconds", type=float, default=15.0)
     p_ana.add_argument("--bpm", type=float, default=None, help="Override BPM for beat-phase offset estimation")
     p_ana.add_argument("--json", action="store_true", dest="cmd_json")
@@ -176,7 +177,24 @@ def main(argv: list[str] | None = None) -> int:
                 track = service.import_track(args.target, analyze=not args.no_analyze)
                 print_tracks([track], as_json)
         elif args.command == "analyze":
-            print_obj(service.analyze(args.target, hook_seconds=args.hook_seconds, bpm=args.bpm), as_json)
+            targets = args.target
+            if len(targets) == 1:
+                print_obj(service.analyze(targets[0], hook_seconds=args.hook_seconds, bpm=args.bpm), as_json)
+            else:
+                def _run_one(t: str) -> dict[str, Any]:
+                    svc = CueboxService(db_path=args.db, media_dir=args.media_dir)
+                    return svc.analyze(t, hook_seconds=args.hook_seconds, bpm=args.bpm)
+
+                with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                    results = list(pool.map(_run_one, targets))
+                if as_json:
+                    print(json.dumps(results, indent=2, ensure_ascii=False))
+                else:
+                    for idx, (t, obj) in enumerate(zip(targets, results)):
+                        if idx > 0:
+                            print("---")
+                        print(f"=== {t} ===")
+                        print_obj(obj, False)
         elif args.command == "clip":
             result = service.clip(
                 target=args.target,

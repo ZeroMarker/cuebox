@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cuebox.audio import analyze_audio, clip_audio
 from cuebox.cli import main as cli_main
@@ -97,6 +100,49 @@ class CueboxTestCase(unittest.TestCase):
             self.assertAlmostEqual(res["duration"], 4.0, delta=0.15)
             stats = analyze_audio(clipped_path, hook_seconds=2.0)
             self.assertIsNotNone(stats["lufs"])
+
+    def test_local_search_does_not_query_audius(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "cuebox.db"
+            media = root / "media"
+            service = CueboxService(db_path=db, media_dir=media)
+            service.store.upsert_track(
+                Track(id="local:fixture", source="local", source_id="fixture",
+                      title="Night Drive", artist="Test Artist"),
+            )
+
+            with patch("cuebox.service.AudiusProvider.search", return_value=[]) as remote:
+                with self.subTest(entrypoint="CLI"):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = cli_main([
+                            "--db", str(db), "--media-dir", str(media),
+                            "search", "Night Drive", "--source", "local", "--json",
+                        ])
+                    self.assertEqual(code, 0)
+                    self.assertEqual([track["id"] for track in json.loads(output.getvalue())],
+                                     ["local:fixture"])
+                    remote.assert_not_called()
+
+                remote.reset_mock()
+                with self.subTest(entrypoint="MCP"):
+                    response = handle_request(service, {
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "music_search", "arguments": {
+                            "query": "Night Drive", "source": "local",
+                        }},
+                    })
+                    self.assertFalse(response["result"]["isError"])
+                    tracks = json.loads(response["result"]["content"][0]["text"])
+                    self.assertEqual([track["id"] for track in tracks], ["local:fixture"])
+                    remote.assert_not_called()
+
+                for source in (None, "audius"):
+                    with self.subTest(source=source):
+                        remote.reset_mock()
+                        service.search("Night Drive", source=source)
+                        remote.assert_called_once_with("Night Drive", limit=10)
 
     def test_cli_and_mcp_protocol(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

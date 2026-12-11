@@ -102,8 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument("track_id", help="Track ID")
     p_prev.add_argument("--json", action="store_true", dest="cmd_json")
 
-    p_imp = sub.add_parser("import", help="Import a remote track ID or local file/directory into the library")
-    p_imp.add_argument("target", help="Track ID or local file/folder path")
+    p_imp = sub.add_parser("import", help="Import one or more remote track IDs or local files/directories into the library")
+    p_imp.add_argument("target", nargs="+", help="One or more Track IDs or local file/folder paths")
     p_imp.add_argument("--license", dest="license_note", help="Optional provenance/license note for local files")
     p_imp.add_argument("--no-analyze", action="store_true", help="Skip LUFS/hook analysis during import")
     p_imp.add_argument("--json", action="store_true", dest="cmd_json")
@@ -169,13 +169,22 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "preview":
             print_obj(service.preview(args.track_id), as_json)
         elif args.command == "import":
-            target_path = Path(args.target)
-            if target_path.exists():
-                tracks = service.import_local(target_path, license_note=args.license_note, analyze=not args.no_analyze)
-                print_tracks(tracks, as_json)
+            targets = args.target
+
+            def _import_one(t: str) -> list[Track]:
+                svc = service if len(targets) == 1 else CueboxService(db_path=args.db, media_dir=args.media_dir)
+                target_path = Path(t)
+                if target_path.exists():
+                    return svc.import_local(target_path, license_note=args.license_note, analyze=not args.no_analyze)
+                return [svc.import_track(t, analyze=not args.no_analyze)]
+
+            if len(targets) == 1:
+                tracks = _import_one(targets[0])
             else:
-                track = service.import_track(args.target, analyze=not args.no_analyze)
-                print_tracks([track], as_json)
+                with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                    batches = list(pool.map(_import_one, targets))
+                tracks = [tr for batch in batches for tr in batch]
+            print_tracks(tracks, as_json)
         elif args.command == "analyze":
             targets = args.target
             if len(targets) == 1:

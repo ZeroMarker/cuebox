@@ -151,6 +151,29 @@ class CueboxTestCase(unittest.TestCase):
             self.assertFalse(clip_resp["result"]["isError"])
             self.assertTrue(clip_out.is_file())
 
+    def test_cli_batch_parallel_import_and_analyze(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "cuebox.db"
+            wav1 = root / "Track One.wav"
+            wav2 = root / "Track Two.wav"
+            make_test_wav(wav1, seconds=6.0)
+            make_test_wav(wav2, seconds=6.0)
+
+            code = cli_main(["--db", str(db), "import", "--no-analyze", str(wav1), str(wav2), "--json"])
+            self.assertEqual(code, 0)
+
+            service = CueboxService(db_path=db, media_dir=root / "media", providers={})
+            tracks = service.store.search_local(limit=10)
+            self.assertEqual(len(tracks), 2)
+            self.assertTrue(all(t.lufs is None for t in tracks))
+
+            ids = [t.id for t in tracks]
+            code = cli_main(["--db", str(db), "analyze", *ids, "--json"])
+            self.assertEqual(code, 0)
+            refreshed = service.store.search_local(limit=10)
+            self.assertTrue(all(t.lufs is not None for t in refreshed))
+
 
 if __name__ == "__main__":
     unittest.main()

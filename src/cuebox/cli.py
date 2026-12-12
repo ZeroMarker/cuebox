@@ -78,7 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_search = sub.add_parser("search", help="Search tracks across providers and local library")
     p_search.add_argument("query", help="Search query")
-    p_search.add_argument("--source", help="Provider name (audius, local)")
+    p_search.add_argument(
+        "--source",
+        help="Provider name (audius, openverse, ccmixter, archive, soundcloud, youtube, local)",
+    )
     p_search.add_argument("--variant", help="Filter by variant type (cover, remix, slowed_reverb, sped_up, piano, ...)")
     p_search.add_argument("--bpm", help="BPM or BPM range, e.g. 90-130")
     p_search.add_argument("--duration", help="Duration range in seconds, e.g. 30-180")
@@ -134,6 +137,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_lib.add_argument("--downloaded", action="store_true", help="Only show tracks with local audio files")
     p_lib.add_argument("--limit", type=int, default=25)
     p_lib.add_argument("--json", action="store_true", dest="cmd_json")
+
+    p_src = sub.add_parser("sources", help="List available music providers/sources")
+    p_src.add_argument("--json", action="store_true", dest="cmd_json")
 
     return parser
 
@@ -227,6 +233,14 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
             )
             print_tracks(tracks, as_json)
+        elif args.command == "sources":
+            sources = service.list_sources()
+            if as_json:
+                print(json.dumps(sources, indent=2, ensure_ascii=False))
+            else:
+                for src in sources:
+                    status = "available" if src["available"] else "unavailable"
+                    print(f"{src['name']:<12} [{src['type']:<6}] {status}")
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

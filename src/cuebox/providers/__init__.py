@@ -10,6 +10,10 @@ from ..models import Track
 
 class MusicProvider(ABC):
     name: str
+    description: str = ""
+
+    def is_available(self) -> bool:
+        return True
 
     @abstractmethod
     def search(self, query: str, limit: int = 10) -> list[Track]:

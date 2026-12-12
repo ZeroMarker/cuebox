@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from .audio import align_start_to_beat, analyze_audio, clip_audio
 from .models import Track
 from .providers import MusicProvider
+from .providers.archive import InternetArchiveProvider
 from .providers.audius import AudiusProvider
+from .providers.ccmixter import CcMixterProvider
 from .providers.local import LocalProvider
+from .providers.openverse import OpenverseProvider
+from .providers.ytdlp import SoundCloudProvider, YouTubeProvider
 from .store import LineageStore
 
 
@@ -29,8 +34,23 @@ class CueboxService:
         self.local_provider = LocalProvider()
         self.providers: dict[str, MusicProvider] = providers if providers is not None else {
             "audius": AudiusProvider(),
+            "openverse": OpenverseProvider(),
+            "ccmixter": CcMixterProvider(),
+            "archive": InternetArchiveProvider(),
+            "soundcloud": SoundCloudProvider(),
+            "youtube": YouTubeProvider(),
             "local": self.local_provider,
         }
+
+    def list_sources(self) -> list[dict[str, Any]]:
+        sources: list[dict[str, Any]] = []
+        for name, provider in self.providers.items():
+            sources.append({
+                "name": name,
+                "available": provider.is_available(),
+                "type": "local" if name == "local" else "remote",
+            })
+        return sources
 
     def _matches_filters(
         self,
@@ -95,14 +115,16 @@ class CueboxService:
 
         remote_names = [source] if source else [k for k in self.providers if k != "local"]
         for name in remote_names:
-            provider = self.providers.get(name)
-            if not provider:
+            if name not in self.providers:
                 raise ValueError(f"Unknown provider: {name}")
+
+        if source is not None:
+            provider = self.providers[source]
             fetched = provider.search(query, limit=limit)
             for track in fetched:
                 self.store.upsert_track(track)
                 for parent_id in track.extra.get("parent_track_ids") or []:
-                    self.store.add_relation(track.id, f"{name}:{parent_id}", "remix_of")
+                    self.store.add_relation(track.id, f"{source}:{parent_id}", "remix_of")
                 if track.id not in seen and self._matches_filters(
                     track,
                     variant_type=variant_type,
@@ -114,6 +136,60 @@ class CueboxService:
                 ):
                     seen.add(track.id)
                     results.append(track)
+            return results[:limit]
+
+        active_remotes = [name for name in remote_names if self.providers[name].is_available()]
+        if not active_remotes:
+            return results[:limit]
+
+        def _fetch_one(name: str) -> tuple[str, list[Track]]:
+            try:
+                return name, self.providers[name].search(query, limit=limit)
+            except Exception:
+                return name, []
+
+        if len(active_remotes) == 1:
+            batches = [_fetch_one(active_remotes[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(6, len(active_remotes))) as pool:
+                batches = list(pool.map(_fetch_one, active_remotes))
+
+        per_source_filtered: list[list[Track]] = []
+        for name, fetched in batches:
+            matched: list[Track] = []
+            for track in fetched:
+                self.store.upsert_track(track)
+                for parent_id in track.extra.get("parent_track_ids") or []:
+                    self.store.add_relation(track.id, f"{name}:{parent_id}", "remix_of")
+                if self._matches_filters(
+                    track,
+                    variant_type=variant_type,
+                    bpm_min=bpm_min,
+                    bpm_max=bpm_max,
+                    duration_min=duration_min,
+                    duration_max=duration_max,
+                    vocals=vocals,
+                ):
+                    matched.append(track)
+            if matched:
+                per_source_filtered.append(matched)
+
+        # Round-robin interleave across providers so multi-source search stays diverse.
+        idx = 0
+        while len(results) < limit:
+            added_any = False
+            for bucket in per_source_filtered:
+                if idx < len(bucket):
+                    track = bucket[idx]
+                    if track.id not in seen:
+                        seen.add(track.id)
+                        results.append(track)
+                        added_any = True
+                        if len(results) >= limit:
+                            break
+            if not added_any:
+                break
+            idx += 1
 
         return results[:limit]
 
@@ -230,6 +306,15 @@ class CueboxService:
                 track = provider.get_track(source_id)
                 if track:
                     self.store.upsert_track(track)
+        elif track and not track.preview_url and track.source in self.providers and track.source != "local":
+            refreshed = self.providers[track.source].get_track(track.source_id)
+            if refreshed:
+                track.preview_url = refreshed.preview_url
+                if refreshed.duration is not None and track.duration is None:
+                    track.duration = refreshed.duration
+                if refreshed.extra:
+                    track.extra = {**track.extra, **refreshed.extra}
+                self.store.upsert_track(track)
         if not track:
             raise ValueError(f"Track not found: {track_id}")
         return {

@@ -16,6 +16,11 @@ from cuebox.cli import main as cli_main
 from cuebox.lineage import canonicalize_title, classify_variant, make_work_id
 from cuebox.mcp_server import handle_request
 from cuebox.models import Track
+from cuebox.providers import MusicProvider
+from cuebox.providers.archive import InternetArchiveProvider
+from cuebox.providers.ccmixter import CcMixterProvider
+from cuebox.providers.openverse import OpenverseProvider
+from cuebox.providers.ytdlp import SoundCloudProvider, YouTubeProvider
 from cuebox.service import CueboxService
 
 
@@ -112,7 +117,14 @@ class CueboxTestCase(unittest.TestCase):
                       title="Night Drive", artist="Test Artist"),
             )
 
-            with patch("cuebox.service.AudiusProvider.search", return_value=[]) as remote:
+            with (
+                patch("cuebox.service.AudiusProvider.search", return_value=[]) as remote,
+                patch("cuebox.service.OpenverseProvider.search", return_value=[]),
+                patch("cuebox.service.CcMixterProvider.search", return_value=[]),
+                patch("cuebox.service.InternetArchiveProvider.search", return_value=[]),
+                patch("cuebox.service.SoundCloudProvider.search", return_value=[]),
+                patch("cuebox.service.YouTubeProvider.search", return_value=[]),
+            ):
                 with self.subTest(entrypoint="CLI"):
                     output = io.StringIO()
                     with redirect_stdout(output):
@@ -219,6 +231,159 @@ class CueboxTestCase(unittest.TestCase):
             self.assertEqual(code, 0)
             refreshed = service.store.search_local(limit=10)
             self.assertTrue(all(t.lufs is not None for t in refreshed))
+
+    def test_new_providers_parsing_and_sources_endpoints(self) -> None:
+        # 1. Openverse mapping (ms -> sec, CC attribution)
+        ov = OpenverseProvider()
+        with patch.object(ov, "_get_json", return_value={
+            "results": [{
+                "id": "ov-1",
+                "title": "Moonlight (Piano Cover)",
+                "creator": "alice",
+                "duration": 12500,
+                "url": "https://cdn.example.com/moonlight.mp3",
+                "foreign_landing_url": "https://example.com/ov-1",
+                "license": "by",
+                "license_version": "4.0",
+                "license_url": "https://creativecommons.org/licenses/by/4.0/",
+                "filetype": "mp3",
+                "tags": [{"name": "piano"}],
+            }]
+        }):
+            tracks = ov.search("moonlight", limit=5)
+            self.assertEqual(len(tracks), 1)
+            self.assertEqual(tracks[0].id, "openverse:ov-1")
+            self.assertEqual(tracks[0].duration, 12.5)
+            self.assertEqual(tracks[0].variant_type, "piano")
+            self.assertIn("CC BY 4.0", tracks[0].license_note or "")
+
+        # 2. ccMixter mapping (mm:ss duration, BPM, remix parent)
+        cm = CcMixterProvider()
+        with patch.object(cm, "_query", return_value=[{
+            "upload_id": 42,
+            "upload_name": "Winter Forest (Remix)",
+            "user_real_name": "Stefan",
+            "upload_tags": ",remix,electronic,",
+            "upload_extra": {"usertags": "electronic,chill", "bpm": 114},
+            "file_page_url": "https://ccmixter.org/files/s/42",
+            "license_name": "CC BY 4.0",
+            "license_url": "https://creativecommons.org/licenses/by/4.0/",
+            "files": [{
+                "file_name": "track.mp3",
+                "download_url": "https://ccmixter.org/content/s/track.mp3",
+                "file_format_info": {"default-ext": "mp3", "ps": "3:30"},
+            }],
+        }]):
+            tracks = cm.search("winter", limit=5)
+            self.assertEqual(len(tracks), 1)
+            self.assertEqual(tracks[0].id, "ccmixter:42")
+            self.assertEqual(tracks[0].duration, 210.0)
+            self.assertEqual(tracks[0].bpm, 114.0)
+            self.assertEqual(tracks[0].variant_type, "remix")
+
+        # 3. Internet Archive search + get_track audio file resolution
+        ia = InternetArchiveProvider()
+        with patch.object(ia, "_get_json", return_value={
+            "response": {"docs": [{
+                "identifier": "DayAway",
+                "title": "Day Away",
+                "creator": "ratt_b",
+                "subject": ["piano"],
+                "licenseurl": "https://creativecommons.org/licenses/by/4.0/",
+            }]}
+        }):
+            tracks = ia.search("piano", limit=5)
+            self.assertEqual(len(tracks), 1)
+            self.assertEqual(tracks[0].id, "archive:DayAway")
+            self.assertEqual(tracks[0].page_url, "https://archive.org/details/DayAway")
+
+        with patch.object(ia, "_get_json", return_value={
+            "metadata": {"title": "Day Away", "creator": "ratt_b", "subject": "piano"},
+            "files": [
+                {"name": "DayAway_64kb.mp3", "source": "derivative", "length": "95.56"},
+                {"name": "DayAway.mp3", "source": "original", "length": "95.56"},
+            ],
+        }):
+            resolved = ia.get_track("DayAway")
+            self.assertIsNotNone(resolved)
+            assert resolved is not None
+            self.assertEqual(resolved.preview_url, "https://archive.org/download/DayAway/DayAway.mp3")
+            self.assertEqual(resolved.duration, 95.56)
+
+        # 4. SoundCloud & YouTube yt-dlp parsing
+        sc = SoundCloudProvider(ytdlp_bin="yt-dlp")
+        with patch.object(sc, "_run_json_lines", return_value=[{
+            "id": "794152339",
+            "title": "Cyberpunk Phonk",
+            "uploader": "omfgshiloh",
+            "duration": 237.3,
+            "webpage_url": "https://soundcloud.com/omfgshiloh/cyberpunk-phonk",
+        }]):
+            tracks = sc.search("cyberpunk phonk", limit=5)
+            self.assertEqual(tracks[0].id, "soundcloud:794152339")
+            self.assertEqual(tracks[0].variant_type, "phonk")
+
+        yt = YouTubeProvider(ytdlp_bin="yt-dlp")
+        with patch.object(yt, "_run_json_lines", return_value=[{
+            "id": "LBgQ_BMJmNo",
+            "title": "Risk It All (Piano Cover)",
+            "channel": "Hyunjoo Jung",
+            "duration": 206,
+            "webpage_url": "https://www.youtube.com/watch?v=LBgQ_BMJmNo",
+        }]):
+            tracks = yt.search("piano cover", limit=5)
+            self.assertEqual(tracks[0].id, "youtube:LBgQ_BMJmNo")
+            self.assertEqual(tracks[0].variant_type, "piano")
+
+        # 5. CLI `sources` & MCP `music_sources` + multi-provider interleaving & fault tolerance
+        class _StubProvider(MusicProvider):
+            def __init__(self, name: str, tracks: list[Track] | None = None, fail: bool = False) -> None:
+                self.name = name
+                self._tracks = tracks or []
+                self._fail = fail
+
+            def search(self, query: str, limit: int = 10) -> list[Track]:
+                if self._fail:
+                    raise RuntimeError("boom")
+                return self._tracks[:limit]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "cuebox.db"
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = cli_main(["--db", str(db), "sources", "--json"])
+            self.assertEqual(code, 0)
+            src_names = {s["name"] for s in json.loads(output.getvalue())}
+            self.assertEqual(
+                src_names,
+                {"audius", "openverse", "ccmixter", "archive", "soundcloud", "youtube", "local"},
+            )
+
+            svc = CueboxService(
+                db_path=db,
+                media_dir=root / "media",
+                providers={
+                    "p1": _StubProvider("p1", [
+                        Track(id="p1:1", source="p1", source_id="1", title="A1", artist="X"),
+                        Track(id="p1:2", source="p1", source_id="2", title="A2", artist="X"),
+                    ]),
+                    "p2": _StubProvider("p2", [
+                        Track(id="p2:1", source="p2", source_id="1", title="B1", artist="Y"),
+                    ]),
+                    "broken": _StubProvider("broken", fail=True),
+                },
+            )
+            merged = svc.search("test", limit=3)
+            self.assertEqual([t.id for t in merged], ["p1:1", "p2:1", "p1:2"])
+
+            resp = handle_request(svc, {
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "music_sources", "arguments": {}},
+            })
+            self.assertFalse(resp["result"]["isError"])
+            mcp_sources = json.loads(resp["result"]["content"][0]["text"])
+            self.assertEqual([s["name"] for s in mcp_sources], ["p1", "p2", "broken"])
 
 
 if __name__ == "__main__":

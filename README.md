@@ -6,7 +6,7 @@ Zero third-party Python dependencies (pure Python 3.10+ stdlib + `ffmpeg`/`ffpro
 
 ## Features
 
-- **Pluggable UGC Providers**: Ships with **Audius** (public API, zero API key required, native Remix lineage) and **Local** audio folder/file scanning; ready for SoundCloud, YouTube, and TikTok URL adapters.
+- **Pluggable UGC & CC Providers**: Ships with **Audius**, **Openverse**, **ccMixter**, **Internet Archive** (all zero API key), **SoundCloud** & **YouTube** (via `yt-dlp`), and **Local** audio folder/file scanning.
 - **Cross-Platform Variant Lineage (SQLite)**: Automatically normalizes titles and classifies variants (`original`, `cover`, `remix`, `slowed_reverb`, `sped_up`, `piano`, `orchestral`, `instrumental`, `phonk`, `lofi`, `mashup`) under a shared `work_id`.
 - **FFmpeg Audio Analysis & Cueing**: Measures duration, integrated LUFS, true peak, and highest-energy **Hook Window**, then trims/loops with fade-in/fade-out and loudness normalization (`-14 LUFS`, etc.).
 - **Dual Interface**: Same core service exposed as `cue` CLI (human-readable + `--json`) and `cue-mcp` (standard JSON-RPC 2.0 MCP stdio server).
@@ -23,8 +23,13 @@ uv pip install --python .venv/bin/python -e .
 ### CLI (`cue`)
 
 ```bash
-# Search UGC tracks on Audius (zero API key needed)
+# List available music sources/providers
+.venv/bin/cue sources
+
+# Search across all providers or target a specific source
 .venv/bin/cue search "cyberpunk phonk" --limit 5
+.venv/bin/cue search "piano" --source openverse --limit 5
+.venv/bin/cue search "lofi beat" --source soundcloud --limit 5
 
 # Filter by variant, duration, or vocals
 .venv/bin/cue search "piano cover" --variant piano --duration 30-240 --json
@@ -55,6 +60,7 @@ Add to Claude Desktop, Cursor, or Antigravity MCP config:
 ```
 
 Exposed tools:
+- `music_sources` — list registered providers and availability
 - `music_search` — multi-provider & local search with variant/BPM/duration/vocals filters
 - `music_versions` — find variants/remixes sharing the same work lineage
 - `music_related` — discover related tracks

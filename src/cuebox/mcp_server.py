@@ -16,12 +16,12 @@ PROTOCOL_VERSION = "2024-11-05"
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "music_search",
-        "description": "Search UGC music across providers (Audius, local library) with variant/BPM/duration filters.",
+        "description": "Search UGC & CC music across providers (audius, openverse, ccmixter, archive, soundcloud, youtube, local) with variant/BPM/duration filters.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query (song title, mood, genre, or variant keyword)"},
-                "source": {"type": "string", "description": "Optional provider name: audius or local"},
+                "source": {"type": "string", "description": "Optional provider name: audius, openverse, ccmixter, archive, soundcloud, youtube, or local"},
                 "variant_type": {"type": "string", "description": "Optional variant filter: original, cover, remix, slowed_reverb, sped_up, piano, orchestral, instrumental"},
                 "bpm_min": {"type": "number"},
                 "bpm_max": {"type": "number"},
@@ -114,6 +114,14 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["target", "output"],
         },
     },
+    {
+        "name": "music_sources",
+        "description": "List all registered music providers and whether each is currently available.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
 ]
 
 
@@ -168,6 +176,8 @@ def dispatch_tool(service: CueboxService, name: str, args: dict[str, Any]) -> An
             loop=bool(args.get("loop", False)),
             normalize_lufs=args.get("normalize_lufs"),
         )
+    if name == "music_sources":
+        return service.list_sources()
     raise ValueError(f"Unknown tool: {name}")
 
 

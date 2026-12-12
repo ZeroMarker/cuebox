@@ -89,8 +89,11 @@ class CueboxService:
                     seen.add(t.id)
                     results.append(t)
 
-        # Query remote providers
-        remote_names = [source] if source and source != "local" else [k for k in self.providers if k != "local"]
+        # Explicitly local searches must never query remote providers.
+        if source == "local":
+            return results[:limit]
+
+        remote_names = [source] if source else [k for k in self.providers if k != "local"]
         for name in remote_names:
             provider = self.providers.get(name)
             if not provider:

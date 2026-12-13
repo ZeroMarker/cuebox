@@ -100,17 +100,13 @@ def _hook_from_samples(samples: array, sr: int, window_seconds: float = 15.0) ->
     return float(best_start), float(best_start + win)
 
 
-def _estimate_beat_offset(samples: array, sr: int, bpm: float | None) -> float | None:
-    """Estimate first-beat phase offset (seconds) by folding 10 ms onset energy over one beat."""
-    if not bpm or bpm <= 30.0 or bpm >= 260.0:
-        return None
-    spb = 60.0 / bpm
-    hop = max(1, int(round(sr * 0.01)))  # 10 ms frames
-    max_samples = min(len(samples), sr * 90)  # analyze up to first 90s
+def _compute_onset_flux(samples: array, sr: int, max_sec: float | None = None) -> tuple[list[float], float]:
+    """Compute 10 ms positive energy-flux envelope and hop duration in seconds."""
+    hop = max(1, int(round(sr * 0.01)))
+    max_samples = len(samples) if max_sec is None else min(len(samples), int(sr * max_sec))
     n_frames = max_samples // hop
     if n_frames < 100:
-        return None
-
+        return [], hop / sr
     env: list[float] = []
     for i in range(n_frames):
         st = i * hop
@@ -120,42 +116,130 @@ def _estimate_beat_offset(samples: array, sr: int, bpm: float | None) -> float |
             v = samples[j]
             s += v * v
         env.append(math.sqrt(s / hop))
-
-    # Positive energy flux highlights percussive attacks
     flux = [0.0] + [max(0.0, env[i] - env[i - 1]) for i in range(1, n_frames)]
+    return flux, hop / sr
+
+
+def _fold_beat_phase(
+    flux: list[float],
+    hop_sec: float,
+    bpm: float,
+    start_idx: int = 0,
+    end_idx: int | None = None,
+) -> tuple[float, float]:
+    """Fold flux[start_idx:end_idx] onto one beat (anchored at t=0), returning (offset_sec, sharpness)."""
+    spb = 60.0 / bpm
     bins = max(20, int(round(spb / 0.01)))
     folded = [0.0] * bins
-    for i, val in enumerate(flux):
-        t = i * (hop / sr)
-        phase = (t % spb) / spb
-        b = int(phase * bins) % bins
-        folded[b] += val
-
+    hi = len(flux) if end_idx is None else min(len(flux), end_idx)
+    lo = max(0, start_idx)
+    for i in range(lo, hi):
+        t = i * hop_sec
+        b = int(((t % spb) / spb) * bins) % bins
+        folded[b] += flux[i]
+    mean_v = sum(folded) / bins
     best_bin = max(range(bins), key=lambda b: folded[b])
-    offset = (best_bin / bins) * spb
-    return round(offset, 3)
+    sharpness = (folded[best_bin] / mean_v) if mean_v > 1e-9 else 0.0
+    return round((best_bin / bins) * spb, 3), sharpness
+
+
+def _refine_bpm_from_flux(flux: list[float], hop_sec: float, bpm: float) -> tuple[float, float, float]:
+    """Scan [bpm-1.0, bpm+1.0] in 0.1 BPM steps on kick flux to catch inaccurate metadata BPM."""
+    if not flux or bpm <= 30.0 or bpm >= 260.0:
+        return bpm, 0.0, 0.0
+    _, orig_sharp = _fold_beat_phase(flux, hop_sec, bpm)
+    candidates = [round(bpm + d * 0.1, 1) for d in range(-10, 11)]
+    int_bpm = float(round(bpm))
+    if int_bpm not in candidates:
+        candidates.append(int_bpm)
+
+    best_bpm = bpm
+    best_sharp = orig_sharp
+    int_sharp = orig_sharp
+    for cand in candidates:
+        if cand <= 30.0 or cand >= 260.0:
+            continue
+        _, sh = _fold_beat_phase(flux, hop_sec, cand)
+        if cand == int_bpm:
+            int_sharp = sh
+        if sh > best_sharp:
+            best_sharp = sh
+            best_bpm = cand
+
+    # Prefer exact integer BPM when it achieves >=96% of peak sharpness
+    if int_sharp >= best_sharp * 0.96 and int_sharp >= orig_sharp * 1.12:
+        best_bpm = int_bpm
+        best_sharp = int_sharp
+
+    if best_sharp >= orig_sharp * 1.15 and abs(best_bpm - bpm) >= 0.08:
+        return round(best_bpm, 2), best_sharp, orig_sharp
+    return bpm, orig_sharp, orig_sharp
+
+
+def _pick_active_window(flux: list[float], lo: int, hi: int, win: int) -> tuple[int, int]:
+    """Pick the highest-energy sub-window of length `win` inside flux[lo:hi]."""
+    if hi - lo <= win:
+        return lo, hi
+    cur = sum(flux[lo : lo + win])
+    best_s = cur
+    best_i = lo
+    for i in range(lo + 1, hi - win + 1):
+        cur += flux[i + win - 1] - flux[i - 1]
+        if cur > best_s:
+            best_s = cur
+            best_i = i
+    return best_i, best_i + win
+
+
+def _estimate_beat_offset(samples: array, sr: int, bpm: float | None) -> float | None:
+    """Estimate first-beat phase offset (seconds) by folding 10 ms onset energy over one beat."""
+    if not bpm or bpm <= 30.0 or bpm >= 260.0:
+        return None
+    flux, hop_sec = _compute_onset_flux(samples, sr, max_sec=120.0)
+    if not flux:
+        return None
+    off, _ = _fold_beat_phase(flux, hop_sec, bpm)
+    return off
 
 
 def _estimate_beat_drift(samples: array, sr: int, bpm: float | None) -> float | None:
-    """Compare first-60s vs last-60s beat phase to detect fractional BPM drift."""
-    if not bpm or bpm <= 30.0 or bpm >= 260.0 or len(samples) < sr * 110:
+    """Compare early vs late active-drum windows to detect fractional BPM drift without break false positives."""
+    if not bpm or bpm <= 30.0 or bpm >= 260.0 or len(samples) < sr * 100:
         return None
+    flux, hop_sec = _compute_onset_flux(samples, sr)
+    if len(flux) < 10000:
+        return None
+    return _estimate_beat_drift_from_flux(flux, hop_sec, bpm)
+
+
+def _estimate_beat_drift_from_flux(flux: list[float], hop_sec: float, bpm: float) -> float | None:
+    """Compare early vs late active 45s windows in flux (both anchored to t=0)."""
+    n = len(flux)
+    win = int(round(45.0 / hop_sec))
+    if n < int(round(100.0 / hop_sec)) or win <= 0:
+        return None
+    mid = n // 2
+    s1, e1 = _pick_active_window(flux, 0, mid, win)
+    s2, e2 = _pick_active_window(flux, mid, n, win)
+    off1, _ = _fold_beat_phase(flux, hop_sec, bpm, s1, e1)
+    off2, _ = _fold_beat_phase(flux, hop_sec, bpm, s2, e2)
     spb = 60.0 / bpm
-    n60 = sr * 60
-    off1 = _estimate_beat_offset(samples[:n60], sr, bpm)
-    off2 = _estimate_beat_offset(samples[-n60:], sr, bpm)
-    if off1 is None or off2 is None:
-        return None
     diff = ((off2 - off1 + spb / 2.0) % spb) - spb / 2.0
     return round(diff, 3)
 
 
 def align_start_to_beat(path: Path | str, start: float, bpm: float) -> tuple[float, float]:
-    """Snap a requested clip start (seconds) to the nearest detected beat onset >= 0."""
+    """Snap a requested clip start (seconds) to the nearest kick-verified beat onset >= 0."""
     sr = 8000
-    samples = _decode_mono_s16(path, sr=sr)
-    offset = _estimate_beat_offset(samples, sr=sr, bpm=bpm) or 0.0
-    spb = 60.0 / bpm
+    kick = _decode_mono_s16(path, sr=sr, af="lowpass=f=180")
+    if _rms_db(kick, 0, len(kick)) <= -55.0:
+        kick = _decode_mono_s16(path, sr=sr)
+    flux, hop_sec = _compute_onset_flux(kick, sr, max_sec=180.0)
+    if not flux:
+        return round(max(0.0, start), 3), 0.0
+    eff_bpm, _, _ = _refine_bpm_from_flux(flux, hop_sec, bpm)
+    offset, _ = _fold_beat_phase(flux, hop_sec, eff_bpm)
+    spb = 60.0 / eff_bpm
     if start <= 1e-6:
         return round(offset, 3), offset
     k = round((start - offset) / spb)
@@ -163,14 +247,20 @@ def align_start_to_beat(path: Path | str, start: float, bpm: float) -> tuple[flo
     return round(aligned, 3), offset
 
 
-def _decode_ebur128_and_mono(path: Path | str, sr: int = 8000) -> tuple[float | None, float | None, float | None, array]:
-    """Single-pass decode: run ebur128=peak=true and emit mono s16le PCM simultaneously."""
+def _decode_ebur128_and_mono(
+    path: Path | str, sr: int = 8000
+) -> tuple[float | None, float | None, float | None, array, array]:
+    """Single-pass decode: run ebur128=peak=true and emit full-band mono + 180Hz kick PCM."""
     cmd = [
         "ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
         "-filter_complex",
-        f"[0:a:0]asplit=2[e][m];[e]ebur128=peak=true[en];[m]aresample={sr},aformat=channel_layouts=mono[mo]",
+        f"[0:a:0]asplit=3[e][m][lp];"
+        f"[e]ebur128=peak=true[en];"
+        f"[m]aresample={sr},aformat=channel_layouts=mono[mo];"
+        f"[lp]aresample={sr},aformat=channel_layouts=mono,lowpass=f=180[ki];"
+        f"[mo][ki]amerge=inputs=2[out]",
         "-map", "[en]", "-f", "null", "-",
-        "-map", "[mo]", "-f", "s16le", "pipe:1",
+        "-map", "[out]", "-ac", "2", "-f", "s16le", "pipe:1",
     ]
     proc = subprocess.run(cmd, capture_output=True, check=True)
     stderr = proc.stderr.decode("utf-8", errors="replace")
@@ -180,9 +270,9 @@ def _decode_ebur128_and_mono(path: Path | str, sr: int = 8000) -> tuple[float | 
     lufs = float(lufs_m[-1]) if lufs_m else None
     lra = float(lra_m[-1]) if lra_m else None
     peak_db = float(peak_m[-1]) if peak_m else None
-    samples = array("h")
-    samples.frombytes(proc.stdout)
-    return lufs, lra, peak_db, samples
+    inter = array("h")
+    inter.frombytes(proc.stdout)
+    return lufs, lra, peak_db, inter[0::2], inter[1::2]
 
 
 def _analyze_mid_slice_bands(
@@ -283,7 +373,7 @@ def analyze_audio(
     """Measure duration, LUFS, LRA, true peak, energy profile, vocal likelihood, beat offset, and audit grade."""
     info = probe_audio(path)
     sr = 8000
-    lufs, lra, peak_db, samples = _decode_ebur128_and_mono(path, sr=sr)
+    lufs, lra, peak_db, samples, kick_samples = _decode_ebur128_and_mono(path, sr=sr)
     hook_start, hook_end = _hook_from_samples(samples, sr=sr, window_seconds=hook_seconds)
 
     # 4-second RMS energy profile for section/drop inspection
@@ -305,8 +395,18 @@ def analyze_audio(
     vocal_score, likely_vocal, sub_high_gap_db, spectral_tone = _analyze_mid_slice_bands(
         path, samples, mono_sr=sr, duration=duration
     )
-    beat_offset = _estimate_beat_offset(samples, sr=sr, bpm=bpm)
-    beat_drift = _estimate_beat_drift(samples, sr=sr, bpm=bpm)
+    use_kick = _rms_db(kick_samples, 0, len(kick_samples)) > -55.0
+    beat_samples = kick_samples if use_kick else samples
+    beat_channel = "kick_180hz" if use_kick else "full_band"
+    detected_bpm: float | None = bpm
+    beat_offset: float | None = None
+    beat_drift: float | None = None
+    if bpm and 30.0 < bpm < 260.0:
+        beat_flux, hop_sec = _compute_onset_flux(beat_samples, sr=sr)
+        if beat_flux:
+            detected_bpm, _, _ = _refine_bpm_from_flux(beat_flux, hop_sec, bpm)
+            beat_offset, _ = _fold_beat_phase(beat_flux, hop_sec, detected_bpm)
+            beat_drift = _estimate_beat_drift_from_flux(beat_flux, hop_sec, detected_bpm)
     suggested_highlight = _suggest_highlight(rms_4s, hook_start, duration)
 
     # Quality audit grade
@@ -322,6 +422,10 @@ def analyze_audio(
         if grade == "PASS":
             grade = "WARN"
         notes.append(f"flat dynamics (LRA {lra:.1f} LU, contrast {dynamic_contrast_db:.1f} dB)")
+    elif lra is not None and lra < 4.5:
+        notes.append(f"tight dynamics (LRA {lra:.1f} LU < 4.5; prefer LRA >= 4.5 for breathing room)")
+    if bpm and detected_bpm and abs(detected_bpm - bpm) >= 0.08:
+        notes.append(f"metadata BPM {bpm} likely inaccurate -> {beat_channel} verified {detected_bpm} BPM")
     if beat_drift is not None and abs(beat_drift) >= 0.08:
         notes.append(f"beat phase drifts {beat_drift:+.3f}s over track (check exact fractional BPM)")
     if spectral_tone == "dark" and sub_high_gap_db is not None:
@@ -342,6 +446,8 @@ def analyze_audio(
         "hook_end": hook_end,
         "dynamic_contrast_db": dynamic_contrast_db,
         "max_drop_jump_db": max_drop_jump_db,
+        "detected_bpm": detected_bpm,
+        "beat_channel": beat_channel,
         "beat_offset_sec": beat_offset,
         "beat_drift_sec": beat_drift,
         "sub_high_gap_db": sub_high_gap_db,

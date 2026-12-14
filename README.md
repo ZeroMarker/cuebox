@@ -77,6 +77,7 @@ Exposed tools:
 
 ## Documentation
 
+- [Changelog](https://github.com/ZeroMarker/cuebox/blob/main/CHANGELOG.md)
 - [视频配乐 CLI / MCP 生态调研与实测报告](docs/LANDSCAPE.md) — Sonicmatch、Soundfetch、Music MCP、Tunetank MCP 与 AI 配乐工具实测对比及推荐组合配置。
 
 ## License

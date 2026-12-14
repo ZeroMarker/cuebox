@@ -1,19 +1,20 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuebox"
-version = "0.1.1"
+version = "0.2.0"
 description = "UGC music discovery, variant lineage, and FFmpeg audio cueing CLI & MCP server for AI video editing agents"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/ZeroMarker/cuebox"
 Repository = "https://github.com/ZeroMarker/cuebox"
+Changelog = "https://github.com/ZeroMarker/cuebox/blob/main/CHANGELOG.md"
 
 [project.scripts]
 cue = "cuebox.cli:main"

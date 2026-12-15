@@ -143,12 +143,18 @@ def _fold_beat_phase(
     return round((best_bin / bins) * spb, 3), sharpness
 
 
-def _refine_bpm_from_flux(flux: list[float], hop_sec: float, bpm: float) -> tuple[float, float, float]:
-    """Scan [bpm-1.0, bpm+1.0] in 0.1 BPM steps on kick flux to catch inaccurate metadata BPM."""
+def _refine_bpm_from_flux(
+    flux: list[float],
+    hop_sec: float,
+    bpm: float,
+    radius: float = 1.0,
+) -> tuple[float, float, float]:
+    """Scan [bpm-radius, bpm+radius] in 0.1 BPM steps on kick flux to catch inaccurate BPM."""
     if not flux or bpm <= 30.0 or bpm >= 260.0:
         return bpm, 0.0, 0.0
     _, orig_sharp = _fold_beat_phase(flux, hop_sec, bpm)
-    candidates = [round(bpm + d * 0.1, 1) for d in range(-10, 11)]
+    steps = max(1, int(round(radius * 10)))
+    candidates = [round(bpm + d * 0.1, 1) for d in range(-steps, steps + 1)]
     int_bpm = float(round(bpm))
     if int_bpm not in candidates:
         candidates.append(int_bpm)
@@ -174,6 +180,60 @@ def _refine_bpm_from_flux(flux: list[float], hop_sec: float, bpm: float) -> tupl
     if best_sharp >= orig_sharp * 1.15 and abs(best_bpm - bpm) >= 0.08:
         return round(best_bpm, 2), best_sharp, orig_sharp
     return bpm, orig_sharp, orig_sharp
+
+
+def _estimate_bpm_from_flux(
+    flux: list[float],
+    hop_sec: float,
+    min_bpm: float = 60.0,
+    max_bpm: float = 200.0,
+) -> float | None:
+    """Estimate BPM from onset flux using lag autocorrelation, or None when not periodic."""
+    n = len(flux)
+    if n < 100:
+        return None
+    min_lag = max(1, int(round(60.0 / (max_bpm * hop_sec))))
+    max_lag = min(n - 1, int(round(60.0 / (min_bpm * hop_sec))))
+    if min_lag >= max_lag:
+        return None
+    total_energy = sum(v * v for v in flux)
+    if total_energy <= 1e-9:
+        return None
+
+    scored: list[tuple[float, int]] = []
+    for lag in range(min_lag, max_lag + 1):
+        num = 0.0
+        e1 = 0.0
+        e2 = 0.0
+        limit = n - lag
+        for i in range(limit):
+            a = flux[i]
+            b = flux[i + lag]
+            num += a * b
+            e1 += a * a
+            e2 += b * b
+        if e1 <= 1e-9 or e2 <= 1e-9:
+            continue
+        corr = num / math.sqrt(e1 * e2)
+        scored.append((corr, lag))
+    if not scored:
+        return None
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    best_corr, best_lag = scored[0]
+    if best_corr < 0.25:
+        return None
+
+    # Prefer the true pulse over a double-period lag when scores are close.
+    chosen_lag = best_lag
+    for corr, lag in sorted(scored, key=lambda pair: pair[1]):
+        if lag >= chosen_lag:
+            break
+        if corr >= best_corr * 0.88 and chosen_lag >= 2 * lag - 2:
+            chosen_lag = lag
+            break
+    coarse_bpm = 60.0 / (chosen_lag * hop_sec)
+    refined, _, _ = _refine_bpm_from_flux(flux, hop_sec, coarse_bpm, radius=3.0)
+    return round(refined, 2)
 
 
 def _pick_active_window(flux: list[float], lo: int, hi: int, win: int) -> tuple[int, int]:
@@ -401,10 +461,14 @@ def analyze_audio(
     detected_bpm: float | None = bpm
     beat_offset: float | None = None
     beat_drift: float | None = None
-    if bpm and 30.0 < bpm < 260.0:
-        beat_flux, hop_sec = _compute_onset_flux(beat_samples, sr=sr)
-        if beat_flux:
+    beat_flux, hop_sec = _compute_onset_flux(beat_samples, sr=sr)
+    if beat_flux:
+        if bpm and 30.0 < bpm < 260.0:
             detected_bpm, _, _ = _refine_bpm_from_flux(beat_flux, hop_sec, bpm)
+        elif bpm is None:
+            estimate_flux = beat_flux[: max(100, int(round(120.0 / hop_sec)))]
+            detected_bpm = _estimate_bpm_from_flux(estimate_flux, hop_sec)
+        if detected_bpm and 30.0 < detected_bpm < 260.0:
             beat_offset, _ = _fold_beat_phase(beat_flux, hop_sec, detected_bpm)
             beat_drift = _estimate_beat_drift_from_flux(beat_flux, hop_sec, detected_bpm)
     suggested_highlight = _suggest_highlight(rms_4s, hook_start, duration)

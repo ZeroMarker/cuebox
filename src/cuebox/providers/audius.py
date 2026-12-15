@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 from ..lineage import classify_variant, make_work_id
 from ..models import Track
-from . import MusicProvider
+from . import DEFAULT_USER_AGENT, MusicProvider, download_to_path
 
 APP_NAME = "cuebox"
 DISCOVERY_ENDPOINT = "https://api.audius.co"
@@ -30,7 +30,7 @@ class AudiusProvider(MusicProvider):
         self.timeout = timeout
 
     def _get_json(self, url: str) -> Any:
-        req = Request(url, headers={"User-Agent": "cuebox/0.1", "Accept": "application/json"})
+        req = Request(url, headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"})
         with urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -147,8 +147,4 @@ class AudiusProvider(MusicProvider):
             raise ValueError(f"Track {track.id} has no stream URL")
         dest_dir.mkdir(parents=True, exist_ok=True)
         out_path = dest_dir / f"audius_{track.source_id}.mp3"
-        req = Request(track.preview_url, headers={"User-Agent": "cuebox/0.1"})
-        with urlopen(req, timeout=max(self.timeout, 30.0)) as resp, out_path.open("wb") as handle:
-            while chunk := resp.read(256 * 1024):
-                handle.write(chunk)
-        return out_path
+        return download_to_path(track.preview_url, out_path, timeout=max(self.timeout, 30.0))

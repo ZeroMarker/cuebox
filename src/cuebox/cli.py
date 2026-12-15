@@ -109,6 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("target", nargs="+", help="One or more Track IDs or local file/folder paths")
     p_imp.add_argument("--license", dest="license_note", help="Optional provenance/license note for local files")
     p_imp.add_argument("--no-analyze", action="store_true", help="Skip LUFS/hook analysis during import")
+    p_imp.add_argument("--force", action="store_true", help="Re-download remote tracks even when cached audio exists")
     p_imp.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_ana = sub.add_parser("analyze", help="Analyze duration, LUFS, LRA, true peak, vocals, beat offset, and audit grade")
@@ -182,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_path = Path(t)
                 if target_path.exists():
                     return svc.import_local(target_path, license_note=args.license_note, analyze=not args.no_analyze)
-                return [svc.import_track(t, analyze=not args.no_analyze)]
+                return [svc.import_track(t, analyze=not args.no_analyze, force=args.force)]
 
             if len(targets) == 1:
                 tracks = _import_one(targets[0])

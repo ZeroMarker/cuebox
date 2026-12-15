@@ -42,6 +42,40 @@ class CueboxService:
             "local": self.local_provider,
         }
 
+    def _resolve_track(self, target: str, fetch_remote: bool = True) -> Track | None:
+        """Look up a track by ID in SQLite, optionally fetching it from its remote provider."""
+        track = self.store.get_track(target)
+        if track or not fetch_remote or ":" not in target:
+            return track
+        source, source_id = target.split(":", 1)
+        provider = self.providers.get(source)
+        if not provider or source == "local":
+            return None
+        try:
+            track = provider.get_track(source_id)
+        except Exception:
+            return None
+        if track:
+            self.store.upsert_track(track)
+        return track
+
+    def _apply_analysis(self, track: Track, stats: dict[str, Any]) -> None:
+        track.duration = stats.get("duration") or track.duration
+        track.lufs = stats.get("lufs")
+        track.hook_start = stats.get("hook_start")
+        track.hook_end = stats.get("hook_end")
+        track.lra = stats.get("lra")
+        track.peak_dbfs = stats.get("peak_dbfs")
+        track.tone = stats.get("tone")
+        track.vocal_score = stats.get("vocal_score")
+        track.audit_grade = stats.get("audit_grade")
+        track.beat_offset_sec = stats.get("beat_offset_sec")
+        track.beat_drift_sec = stats.get("beat_drift_sec")
+        if stats.get("detected_bpm") is not None:
+            track.bpm = stats["detected_bpm"]
+        if track.vocals is None and stats.get("likely_vocal") is not None:
+            track.vocals = bool(stats["likely_vocal"])
+
     def list_sources(self) -> list[dict[str, Any]]:
         sources: list[dict[str, Any]] = []
         for name, provider in self.providers.items():
@@ -194,14 +228,7 @@ class CueboxService:
         return results[:limit]
 
     def get_versions(self, track_id: str, limit: int = 15, fetch_remote: bool = True) -> list[Track]:
-        track = self.store.get_track(track_id)
-        if not track and ":" in track_id:
-            source, source_id = track_id.split(":", 1)
-            provider = self.providers.get(source)
-            if provider:
-                track = provider.get_track(source_id)
-                if track:
-                    self.store.upsert_track(track)
+        track = self._resolve_track(track_id)
         if not track:
             return []
 
@@ -217,14 +244,7 @@ class CueboxService:
         return self.store.get_versions(track.id)[:limit]
 
     def get_related(self, track_id: str, limit: int = 10, fetch_remote: bool = True) -> list[Track]:
-        track = self.store.get_track(track_id)
-        if not track and ":" in track_id:
-            source, source_id = track_id.split(":", 1)
-            provider = self.providers.get(source)
-            if provider:
-                track = provider.get_track(source_id)
-                if track:
-                    self.store.upsert_track(track)
+        track = self._resolve_track(track_id)
         if not track:
             return []
 
@@ -243,54 +263,37 @@ class CueboxService:
         for track in tracks:
             if analyze and track.local_path:
                 stats = analyze_audio(track.local_path, bpm=track.bpm)
-                track.lufs = stats["lufs"]
-                track.hook_start = stats["hook_start"]
-                track.hook_end = stats["hook_end"]
-                if track.vocals is None and stats.get("likely_vocal") is not None:
-                    track.vocals = bool(stats["likely_vocal"])
+                self._apply_analysis(track, stats)
             imported.append(self.store.upsert_track(track))
         return imported
 
-    def import_track(self, track_id: str, analyze: bool = True) -> Track:
-        track = self.store.get_track(track_id)
-        if not track and ":" in track_id:
-            source, source_id = track_id.split(":", 1)
-            provider = self.providers.get(source)
-            if provider:
-                track = provider.get_track(source_id)
+    def import_track(self, track_id: str, analyze: bool = True, force: bool = False) -> Track:
+        track = self._resolve_track(track_id)
         if not track:
             raise ValueError(f"Track not found: {track_id}")
 
         provider = self.providers.get(track.source)
         if not provider:
             raise ValueError(f"No provider registered for source '{track.source}'")
-        downloaded = provider.download(track, self.media_dir)
-        track.local_path = str(downloaded.resolve())
+        existing = Path(track.local_path) if track.local_path else None
+        if force or not (existing and existing.is_file()):
+            downloaded = provider.download(track, self.media_dir)
+            track.local_path = str(downloaded.resolve())
         if analyze:
             stats = analyze_audio(track.local_path, bpm=track.bpm)
-            track.duration = stats["duration"] or track.duration
-            track.lufs = stats["lufs"]
-            track.hook_start = stats["hook_start"]
-            track.hook_end = stats["hook_end"]
-            if track.vocals is None and stats.get("likely_vocal") is not None:
-                track.vocals = bool(stats["likely_vocal"])
+            self._apply_analysis(track, stats)
         return self.store.upsert_track(track)
 
     def analyze(self, target: str, hook_seconds: float = 15.0, bpm: float | None = None) -> dict[str, Any]:
         """Analyze either a local audio file path or a cached/imported track_id."""
-        track = self.store.get_track(target)
+        track = self._resolve_track(target)
         file_path = Path(track.local_path) if (track and track.local_path) else Path(target)
         if not file_path.is_file():
             raise FileNotFoundError(f"No local audio file for '{target}'. Run import first.")
         eff_bpm = bpm if bpm is not None else (track.bpm if track else None)
         stats = analyze_audio(file_path, hook_seconds=hook_seconds, bpm=eff_bpm)
         if track:
-            track.duration = stats["duration"] or track.duration
-            track.lufs = stats["lufs"]
-            track.hook_start = stats["hook_start"]
-            track.hook_end = stats["hook_end"]
-            if track.vocals is None and stats.get("likely_vocal") is not None:
-                track.vocals = bool(stats["likely_vocal"])
+            self._apply_analysis(track, stats)
             self.store.upsert_track(track)
             stats["track_id"] = track.id
             if track.bpm is not None:
@@ -300,12 +303,7 @@ class CueboxService:
     def preview(self, track_id: str) -> dict[str, Any]:
         track = self.store.get_track(track_id)
         if not track and ":" in track_id:
-            source, source_id = track_id.split(":", 1)
-            provider = self.providers.get(source)
-            if provider:
-                track = provider.get_track(source_id)
-                if track:
-                    self.store.upsert_track(track)
+            track = self._resolve_track(track_id)
         elif track and not track.preview_url and track.source in self.providers and track.source != "local":
             refreshed = self.providers[track.source].get_track(track.source_id)
             if refreshed:
@@ -342,7 +340,7 @@ class CueboxService:
         align_beat: bool = False,
         bpm: float | None = None,
     ) -> dict[str, Any]:
-        track = self.store.get_track(target)
+        track = self._resolve_track(target)
         if track and not track.local_path:
             track = self.import_track(track.id, analyze=use_hook)
         file_path = Path(track.local_path) if (track and track.local_path) else Path(target)
@@ -382,4 +380,14 @@ class CueboxService:
         if beat_offset_used is not None:
             res["beat_aligned"] = True
             res["beat_offset_sec"] = beat_offset_used
+        if track:
+            res.update({
+                "track_id": track.id,
+                "title": track.title,
+                "artist": track.artist,
+                "source": track.source,
+                "page_url": track.page_url,
+                "preview_url": track.preview_url,
+                "license_note": track.license_note,
+            })
         return res

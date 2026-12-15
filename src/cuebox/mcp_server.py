@@ -22,7 +22,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "query": {"type": "string", "description": "Search query (song title, mood, genre, or variant keyword)"},
                 "source": {"type": "string", "description": "Optional provider name: audius, openverse, ccmixter, archive, soundcloud, youtube, or local"},
-                "variant_type": {"type": "string", "description": "Optional variant filter: original, cover, remix, slowed_reverb, sped_up, piano, orchestral, instrumental"},
+                "variant_type": {"type": "string", "description": "Optional variant filter: original, cover, remix, slowed_reverb, sped_up, piano, orchestral, instrumental, phonk, lofi, mashup"},
                 "bpm_min": {"type": "number"},
                 "bpm_max": {"type": "number"},
                 "duration_min": {"type": "number"},
@@ -77,20 +77,26 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "Track ID or local file/directory path"},
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Multiple track IDs or local paths; combined with target when both are supplied",
+                },
                 "license_note": {"type": "string"},
                 "analyze": {"type": "boolean", "default": True},
+                "force": {"type": "boolean", "default": False, "description": "Re-download cached remote tracks"},
             },
-            "required": ["target"],
         },
     },
     {
         "name": "music_analyze",
-        "description": "Analyze duration, integrated LUFS, true peak dBFS, and highest-energy hook window of a track or file.",
+        "description": "Analyze duration, integrated LUFS, true peak, hook window, vocals, tone, beat timing, and audit grade of a track or file.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "Imported track ID or local audio file path"},
                 "hook_seconds": {"type": "number", "default": 15.0},
+                "bpm": {"type": "number", "description": "Optional BPM override for beat-phase and drift analysis"},
             },
             "required": ["target"],
         },
@@ -110,6 +116,8 @@ TOOLS: list[dict[str, Any]] = [
                 "fade_out": {"type": "number", "default": 0.0},
                 "loop": {"type": "boolean", "default": False},
                 "normalize_lufs": {"type": "number", "description": "Target LUFS loudness, e.g. -14"},
+                "align_beat": {"type": "boolean", "default": False, "description": "Snap clip start to detected beat onset phase"},
+                "bpm": {"type": "number", "description": "Optional BPM override for beat alignment"},
             },
             "required": ["target", "output"],
         },
@@ -156,14 +164,31 @@ def dispatch_tool(service: CueboxService, name: str, args: dict[str, Any]) -> An
     if name == "music_preview":
         return service.preview(args["track_id"])
     if name == "music_import":
-        target = args["target"]
+        targets: list[str] = []
+        if args.get("target"):
+            targets.append(args["target"])
+        if args.get("targets"):
+            targets.extend(str(t) for t in args["targets"])
+        if not targets:
+            raise ValueError("music_import requires 'target' or 'targets'")
         analyze = bool(args.get("analyze", True))
-        if Path(target).exists():
-            tracks = service.import_local(target, license_note=args.get("license_note"), analyze=analyze)
-            return [t.to_dict() for t in tracks]
-        return service.import_track(target, analyze=analyze).to_dict()
+        force = bool(args.get("force", False))
+        results: list[dict[str, Any]] = []
+        for target in targets:
+            if Path(target).exists():
+                tracks = service.import_local(target, license_note=args.get("license_note"), analyze=analyze)
+                results.extend(t.to_dict() for t in tracks)
+            else:
+                results.append(service.import_track(target, analyze=analyze, force=force).to_dict())
+        if args.get("target") and not args.get("targets") and len(results) == 1:
+            return results[0]
+        return results
     if name == "music_analyze":
-        return service.analyze(args["target"], hook_seconds=float(args.get("hook_seconds", 15.0)))
+        return service.analyze(
+            args["target"],
+            hook_seconds=float(args.get("hook_seconds", 15.0)),
+            bpm=args.get("bpm"),
+        )
     if name == "music_clip":
         return service.clip(
             target=args["target"],
@@ -175,6 +200,8 @@ def dispatch_tool(service: CueboxService, name: str, args: dict[str, Any]) -> An
             fade_out=float(args.get("fade_out", 0.0)),
             loop=bool(args.get("loop", False)),
             normalize_lufs=args.get("normalize_lufs"),
+            align_beat=bool(args.get("align_beat", False)),
+            bpm=args.get("bpm"),
         )
     if name == "music_sources":
         return service.list_sources()

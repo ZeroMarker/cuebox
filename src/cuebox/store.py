@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS tracks (
     hook_start REAL,
     hook_end REAL,
     lufs REAL,
+    lra REAL,
+    peak_dbfs REAL,
+    tone TEXT,
+    vocal_score REAL,
+    audit_grade TEXT,
+    beat_offset_sec REAL,
+    beat_drift_sec REAL,
     preview_url TEXT,
     page_url TEXT,
     local_path TEXT,
@@ -54,6 +61,19 @@ CREATE INDEX IF NOT EXISTS idx_tracks_variant ON tracks(variant_type);
 CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source);
 """
 
+SCHEMA_VERSION = 1
+
+# Columns added after the initial 0.1 schema; applied on open to migrate existing libraries.
+MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("lra", "REAL"),
+    ("peak_dbfs", "REAL"),
+    ("tone", "TEXT"),
+    ("vocal_score", "REAL"),
+    ("audit_grade", "TEXT"),
+    ("beat_offset_sec", "REAL"),
+    ("beat_drift_sec", "REAL"),
+]
+
 
 def default_db_path() -> Path:
     return Path.home() / ".cuebox" / "library.db"
@@ -68,11 +88,23 @@ class LineageStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000")
         return conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)")}
+            for name, decl in MIGRATION_COLUMNS:
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE tracks ADD COLUMN {name} {decl}")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.DatabaseError:
+                pass
 
     def _row_to_track(self, row: sqlite3.Row) -> Track:
         vocals_val = row["vocals"]
@@ -92,6 +124,13 @@ class LineageStore:
             hook_start=row["hook_start"],
             hook_end=row["hook_end"],
             lufs=row["lufs"],
+            lra=row["lra"],
+            peak_dbfs=row["peak_dbfs"],
+            tone=row["tone"],
+            vocal_score=row["vocal_score"],
+            audit_grade=row["audit_grade"],
+            beat_offset_sec=row["beat_offset_sec"],
+            beat_drift_sec=row["beat_drift_sec"],
             preview_url=row["preview_url"],
             page_url=row["page_url"],
             local_path=row["local_path"],
@@ -116,9 +155,10 @@ class LineageStore:
                 INSERT INTO tracks (
                     id, work_id, source, source_id, title, artist, variant_type,
                     duration, bpm, musical_key, mood_json, vocals,
-                    hook_start, hook_end, lufs, preview_url, page_url,
-                    local_path, license_note, extra_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    hook_start, hook_end, lufs, lra, peak_dbfs, tone, vocal_score,
+                    audit_grade, beat_offset_sec, beat_drift_sec,
+                    preview_url, page_url, local_path, license_note, extra_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(id) DO UPDATE SET
                     work_id = excluded.work_id,
                     title = excluded.title,
@@ -132,6 +172,13 @@ class LineageStore:
                     hook_start = COALESCE(excluded.hook_start, tracks.hook_start),
                     hook_end = COALESCE(excluded.hook_end, tracks.hook_end),
                     lufs = COALESCE(excluded.lufs, tracks.lufs),
+                    lra = COALESCE(excluded.lra, tracks.lra),
+                    peak_dbfs = COALESCE(excluded.peak_dbfs, tracks.peak_dbfs),
+                    tone = COALESCE(excluded.tone, tracks.tone),
+                    vocal_score = COALESCE(excluded.vocal_score, tracks.vocal_score),
+                    audit_grade = COALESCE(excluded.audit_grade, tracks.audit_grade),
+                    beat_offset_sec = COALESCE(excluded.beat_offset_sec, tracks.beat_offset_sec),
+                    beat_drift_sec = COALESCE(excluded.beat_drift_sec, tracks.beat_drift_sec),
                     preview_url = COALESCE(excluded.preview_url, tracks.preview_url),
                     page_url = COALESCE(excluded.page_url, tracks.page_url),
                     local_path = COALESCE(excluded.local_path, tracks.local_path),
@@ -155,6 +202,13 @@ class LineageStore:
                     track.hook_start,
                     track.hook_end,
                     track.lufs,
+                    track.lra,
+                    track.peak_dbfs,
+                    track.tone,
+                    track.vocal_score,
+                    track.audit_grade,
+                    track.beat_offset_sec,
+                    track.beat_drift_sec,
                     track.preview_url,
                     track.page_url,
                     track.local_path,

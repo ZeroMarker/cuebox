@@ -8,7 +8,7 @@ Zero third-party Python dependencies (pure Python 3.10+ stdlib + `ffmpeg`/`ffpro
 
 - **Pluggable UGC & CC Providers**: Ships with **Audius**, **Openverse**, **ccMixter**, **Internet Archive** (all zero API key), **SoundCloud** & **YouTube** (via `yt-dlp`), and **Local** audio folder/file scanning.
 - **Cross-Platform Variant Lineage (SQLite)**: Automatically normalizes titles and classifies variants (`original`, `cover`, `remix`, `slowed_reverb`, `sped_up`, `piano`, `orchestral`, `instrumental`, `phonk`, `lofi`, `mashup`) under a shared `work_id`.
-- **FFmpeg Audio Analysis & Cueing**: Measures duration, integrated LUFS, true peak, and highest-energy **Hook Window**, then trims/loops with fade-in/fade-out and loudness normalization (`-14 LUFS`, etc.).
+- **FFmpeg Audio Analysis & Cueing**: Measures duration, integrated LUFS, LRA, true peak, spectral tone, vocal likelihood, audit grade, automatic/refined BPM, beat offset/drift, and highest-energy **Hook Window**, then trims/loops with fade-in/fade-out, beat alignment (`--align-beat`), and loudness normalization (`-14 LUFS`, etc.). Analysis results are persisted in SQLite with automatic schema migration.
 - **Dual Interface**: Same core service exposed as `cue` CLI (human-readable + `--json`) and `cue-mcp` (standard JSON-RPC 2.0 MCP stdio server).
 
 ## Quick Start
@@ -37,11 +37,16 @@ uv pip install --python .venv/bin/python -e .
 # Discover remixes & cross-platform variants of the same work
 .venv/bin/cue versions audius:<track_id>
 
-# Import a remote track (downloads audio + analyzes LUFS & hook window) or local folder
-.venv/bin/cue import audius:<track_id>
-.venv/bin/cue import ./my-music-folder
+# Import one or more remote tracks/folders in parallel (downloads audio + analyzes LUFS, BPM & hook)
+.venv/bin/cue import audius:<track_id> ./my-music-folder
+.venv/bin/cue import audius:<track_id> --force   # re-download cached audio
+
+# Batch analyze local files or imported track IDs (up to 4 in parallel)
+.venv/bin/cue analyze ./my-music-folder/*.wav
+.venv/bin/cue analyze audius:<track_id> --bpm 120
 
 # Clip 15s starting at the detected high-energy hook window with fades and -14 LUFS
+# Remote track IDs are imported on demand, and the result includes provenance/license fields.
 .venv/bin/cue clip audius:<track_id> -o clip.wav --hook --duration 15 --fade-in 0.3 --fade-out 1.5 --lufs -14
 ```
 
@@ -65,9 +70,9 @@ Exposed tools:
 - `music_versions` — find variants/remixes sharing the same work lineage
 - `music_related` — discover related tracks
 - `music_preview` — return stream/page URLs and metadata
-- `music_import` — download remote track or scan local files into SQLite
-- `music_analyze` — measure duration, LUFS, true peak, and hook window
-- `music_clip` — FFmpeg trim/loop/fade/LUFS export
+- `music_import` — download remote track(s) or scan local files into SQLite (supports `target`/`targets` and `force`)
+- `music_analyze` — measure duration, LUFS, peak, hook window, tone, vocals, beat timing, and audit grade (optional `bpm` override)
+- `music_clip` — FFmpeg trim/loop/fade/LUFS export with hook-window start and `align_beat`/`bpm` support
 
 ## Development
 

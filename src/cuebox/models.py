@@ -23,6 +23,13 @@ class Track:
     hook_start: float | None = None
     hook_end: float | None = None
     lufs: float | None = None
+    lra: float | None = None
+    peak_dbfs: float | None = None
+    tone: str | None = None
+    vocal_score: float | None = None
+    audit_grade: str | None = None
+    beat_offset_sec: float | None = None
+    beat_drift_sec: float | None = None
     preview_url: str | None = None
     page_url: str | None = None
     local_path: str | None = None

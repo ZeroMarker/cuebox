@@ -6,6 +6,8 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -22,6 +24,7 @@ from cuebox.providers.ccmixter import CcMixterProvider
 from cuebox.providers.openverse import OpenverseProvider
 from cuebox.providers.ytdlp import SoundCloudProvider, YouTubeProvider
 from cuebox.service import CueboxService
+from cuebox.store import LineageStore
 
 
 def make_test_wav(path: Path, seconds: float = 12.0) -> None:
@@ -35,6 +38,21 @@ def make_test_wav(path: Path, seconds: float = 12.0) -> None:
             "ffmpeg", "-v", "error", "-y",
             "-f", "lavfi", "-i", f"aevalsrc='{expr}':s=44100:d={seconds}",
             "-ac", "2",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+def make_click_wav(path: Path, bpm: float = 120.0, seconds: float = 12.0) -> None:
+    """Create a synthetic WAV with low-frequency kick-like bursts at a fixed BPM."""
+    period = 60.0 / bpm
+    expr = f"if(lt(mod(t,{period:.4f}),0.06),0.8*sin(2*PI*80*t),0)"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", f"aevalsrc='{expr}':s=8000:d={seconds}",
+            "-ac", "1",
             str(path),
         ],
         check=True,
@@ -63,6 +81,184 @@ class CueboxTestCase(unittest.TestCase):
         # All 7 variants map to the exact same work_id!
         self.assertEqual(len(work_ids), 1)
         self.assertEqual(canonicalize_title("Interstellar (Piano Cover) [HQ]"), "interstellar")
+
+    def test_lineage_strict_variants_and_feat_stripping(self) -> None:
+        cases = [
+            ("Piano Man", "original"),
+            ("Cover Me", "original"),
+            ("Mix Tape", "original"),
+            ("Song (Piano)", "piano"),
+            ("Song - Piano", "piano"),
+            ("Song (Club Mix)", "remix"),
+        ]
+        for title, expected in cases:
+            variant, _ = classify_variant(title)
+            self.assertEqual(variant, expected, f"Wrong variant for {title}")
+        self.assertEqual(canonicalize_title("Song (feat. Guest)"), "song")
+
+    def test_sqlite_schema_migration_from_legacy_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                """
+                CREATE TABLE works (id TEXT PRIMARY KEY, canonical_title TEXT NOT NULL, original_artist TEXT);
+                CREATE TABLE tracks (
+                    id TEXT PRIMARY KEY, work_id TEXT NOT NULL, source TEXT NOT NULL, source_id TEXT NOT NULL,
+                    title TEXT NOT NULL, artist TEXT NOT NULL, variant_type TEXT NOT NULL DEFAULT 'original',
+                    duration REAL, bpm REAL, musical_key TEXT, mood_json TEXT NOT NULL DEFAULT '[]', vocals INTEGER,
+                    hook_start REAL, hook_end REAL, lufs REAL, preview_url TEXT, page_url TEXT,
+                    local_path TEXT, license_note TEXT, extra_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(source, source_id)
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = LineageStore(db_path=db)
+            cols = {row["name"] for row in store._connect().execute("PRAGMA table_info(tracks)")}
+            self.assertTrue({"lra", "peak_dbfs", "tone", "audit_grade", "beat_offset_sec"} <= cols)
+            track = store.upsert_track(
+                Track(id="local:migrated", source="local", source_id="migrated", title="Migrated", artist="A")
+            )
+            loaded = store.get_track(track.id)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertIsNone(loaded.audit_grade)
+            with store._connect() as check:
+                self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 1)
+
+    def test_auto_bpm_analysis_persistence_and_beat_align(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "cuebox.db"
+            wav = root / "Click Track.wav"
+            make_click_wav(wav, bpm=120.0, seconds=12.0)
+
+            service = CueboxService(db_path=db, media_dir=root / "media", providers={})
+            imported = service.import_local(wav, analyze=True)
+            self.assertEqual(len(imported), 1)
+            track = imported[0]
+            self.assertIsNotNone(track.bpm)
+            assert track.bpm is not None
+            self.assertAlmostEqual(track.bpm, 120.0, delta=1.5)
+            self.assertIsNotNone(track.lra)
+            self.assertIsNotNone(track.peak_dbfs)
+            self.assertIsNotNone(track.vocal_score)
+            self.assertIsNotNone(track.audit_grade)
+            self.assertIsNotNone(track.beat_offset_sec)
+
+            stats = service.analyze(track.id)
+            self.assertIsNotNone(stats["bpm"])
+            self.assertAlmostEqual(stats["detected_bpm"], 120.0, delta=1.5)
+
+            out = root / "aligned.wav"
+            res = service.clip(track.id, out, start=1.13, duration=2.0, align_beat=True)
+            self.assertTrue(out.is_file())
+            self.assertTrue(res.get("beat_aligned"))
+            self.assertEqual(res["track_id"], track.id)
+            self.assertEqual(res["license_note"], "Local asset")
+
+    def test_remote_clip_resolution_and_download_reuse(self) -> None:
+        class _StubRemote(MusicProvider):
+            name = "stub"
+
+            def __init__(self, src: Path) -> None:
+                self.src = src
+                self.downloads = 0
+
+            def search(self, query: str, limit: int = 10) -> list[Track]:
+                return []
+
+            def get_track(self, source_id: str) -> Track | None:
+                return Track(
+                    id=f"stub:{source_id}",
+                    source="stub",
+                    source_id=source_id,
+                    title="Remote Track",
+                    artist="Remote Artist",
+                    page_url="https://example.com/track",
+                    preview_url="https://example.com/track.mp3",
+                    license_note="CC BY 4.0",
+                )
+
+            def download(self, track: Track, dest_dir: Path) -> Path:
+                self.downloads += 1
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                out = dest_dir / f"{track.source_id}.wav"
+                shutil.copy2(self.src, out)
+                return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav = root / "source.wav"
+            make_test_wav(wav, seconds=8.0)
+            stub = _StubRemote(wav)
+            service = CueboxService(
+                db_path=root / "cuebox.db",
+                media_dir=root / "media",
+                providers={"stub": stub},
+            )
+            out = root / "remote_clip.wav"
+            res = service.clip("stub:42", out, start=1.0, duration=2.0)
+            self.assertTrue(out.is_file())
+            self.assertEqual(res["track_id"], "stub:42")
+            self.assertEqual(res["license_note"], "CC BY 4.0")
+            self.assertEqual(stub.downloads, 1)
+
+            service.import_track("stub:42", analyze=False)
+            self.assertEqual(stub.downloads, 1)
+            service.import_track("stub:42", analyze=False, force=True)
+            self.assertEqual(stub.downloads, 2)
+
+    def test_mcp_new_cli_parity_parameters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "cuebox.db"
+            wav = root / "Kick.wav"
+            wav2 = root / "Kick2.wav"
+            make_click_wav(wav, bpm=120.0, seconds=10.0)
+            make_click_wav(wav2, bpm=100.0, seconds=6.0)
+            service = CueboxService(db_path=db, media_dir=root / "media", providers={})
+
+            list_resp = handle_request(service, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            tools = {t["name"]: t for t in list_resp["result"]["tools"]}
+            clip_props = tools["music_clip"]["inputSchema"]["properties"]
+            self.assertIn("align_beat", clip_props)
+            self.assertIn("bpm", clip_props)
+            self.assertIn("bpm", tools["music_analyze"]["inputSchema"]["properties"])
+            self.assertIn("targets", tools["music_import"]["inputSchema"]["properties"])
+
+            analyze_resp = handle_request(service, {
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "music_analyze", "arguments": {"target": str(wav), "bpm": 120}},
+            })
+            self.assertFalse(analyze_resp["result"]["isError"])
+            analyzed = json.loads(analyze_resp["result"]["content"][0]["text"])
+            self.assertAlmostEqual(analyzed["detected_bpm"], 120.0, delta=1.5)
+
+            out = root / "mcp_aligned.wav"
+            clip_resp = handle_request(service, {
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "music_clip", "arguments": {
+                    "target": str(wav), "output": str(out), "start": 1.13,
+                    "duration": 2.0, "align_beat": True, "bpm": 120,
+                }},
+            })
+            self.assertFalse(clip_resp["result"]["isError"])
+            self.assertTrue(out.is_file())
+            self.assertTrue(json.loads(clip_resp["result"]["content"][0]["text"])["beat_aligned"])
+
+            import_resp = handle_request(service, {
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "music_import", "arguments": {
+                    "targets": [str(wav), str(wav2)], "analyze": False,
+                }},
+            })
+            self.assertFalse(import_resp["result"]["isError"])
+            imported = json.loads(import_resp["result"]["content"][0]["text"])
+            self.assertEqual(len(imported), 2)
 
     def test_store_versions_and_local_import_and_clip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

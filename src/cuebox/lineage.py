@@ -9,14 +9,39 @@ import re
 VARIANT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("slowed_reverb", re.compile(r"\b(slowed\s*[\+&]\s*reverb|slowed\s+down|slowed|reverb\s+version)\b", re.I)),
     ("sped_up", re.compile(r"\b(sped\s*up|speed\s*up|nightcore|1\.\d+x)\b", re.I)),
-    ("piano", re.compile(r"\b(piano\s*(cover|version|solo|arrangement)?)\b", re.I)),
+    (
+        "piano",
+        re.compile(
+            r"(?:[\(\[\{][^)\]\}]*\bpiano\b[^)\]\}]*[\)\]\}]"
+            r"|\bpiano\s+(?:cover|version|solo|arrangement|remix|instrumental|edit|mix)\b"
+            r"|\b(?:cover|version|solo|arrangement|remix|instrumental)\s*[-–—(]?\s*piano\b"
+            r"|[-–—|]\s*piano\s*$)",
+            re.I,
+        ),
+    ),
     ("orchestral", re.compile(r"\b(orchestral|symphonic|cinematic\s*(version|arrangement|cover)|strings\s*version)\b", re.I)),
     ("instrumental", re.compile(r"\b(instrumental|karaoke|no\s*vocals|backing\s*track|off\s*vocal)\b", re.I)),
     ("phonk", re.compile(r"\b(phonk|drift\s*phonk)\b", re.I)),
     ("lofi", re.compile(r"\b(lo[\-\s]?fi|chillhop)\b", re.I)),
     ("mashup", re.compile(r"\b(mashup|mash[\-\s]?up)\b", re.I)),
-    ("remix", re.compile(r"\b(remix|bootleg|flip|edit|vip|rework|mix)\b", re.I)),
-    ("cover", re.compile(r"\b(cover|acoustic|live\s*version|arrangement|guitar\s*version|violin\s*version)\b", re.I)),
+    (
+        "remix",
+        re.compile(
+            r"\b(remix|re-mix|bootleg|flip|edit|vip|rework"
+            r"|club\s+mix|dance\s+mix|extended\s+mix|radio\s+mix|dj\s+mix)\b",
+            re.I,
+        ),
+    ),
+    (
+        "cover",
+        re.compile(
+            r"(?:[\(\[\{][^)\]\}]*\b(?:cover|acoustic|live\s*version|arrangement|guitar\s*version|violin\s*version)\b[^)\]\}]*[\)\]\}]"
+            r"|\b(?:cover|acoustic|live)\s+(?:version|cover|by|of|arrangement)\b"
+            r"|\b(?:piano|acoustic|guitar|violin|orchestral|vocal)\s+cover\b"
+            r"|[-–—|]\s*(?:cover|acoustic|live\s*version|arrangement|guitar\s*version|violin\s*version)\b)",
+            re.I,
+        ),
+    ),
 ]
 
 NON_VOCAL_VARIANTS = {"instrumental", "piano", "orchestral"}
@@ -26,7 +51,8 @@ BRACKET_STRIP_RE = re.compile(
     r"[\(\[\{][^)\]\}]*("
     r"remix|cover|slowed|reverb|sped\s*up|speed\s*up|nightcore|piano|orchestral|"
     r"instrumental|karaoke|acoustic|live|edit|flip|bootleg|vip|mashup|version|"
-    r"lofi|lo-fi|phonk|official|audio|video|hq|hd|extended|short|radio"
+    r"lofi|lo-fi|phonk|official|audio|video|hq|hd|extended|short|radio|"
+    r"feat\.?|featuring|ft\.?"
     r")[^)\]\}]*[\)\]\}]",
     re.I,
 )

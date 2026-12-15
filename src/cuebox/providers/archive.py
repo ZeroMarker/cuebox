@@ -12,12 +12,12 @@ from urllib.request import Request, urlopen
 
 from ..lineage import classify_variant, make_work_id
 from ..models import Track
-from . import MusicProvider
+from . import DEFAULT_USER_AGENT, MusicProvider, download_to_path
 
 SEARCH_URL = "https://archive.org/advancedsearch.php"
 METADATA_URL = "https://archive.org/metadata"
 DOWNLOAD_BASE = "https://archive.org/download"
-USER_AGENT = "cuebox/0.1 (https://github.com/cuebox)"
+USER_AGENT = DEFAULT_USER_AGENT
 AUDIO_EXTS = (".mp3", ".ogg", ".flac", ".wav", ".m4a")
 
 
@@ -188,8 +188,4 @@ class InternetArchiveProvider(MusicProvider):
             ext = ".mp3"
         dest_dir.mkdir(parents=True, exist_ok=True)
         out_path = dest_dir / _safe_filename(track.source_id, ext)
-        req = Request(url, headers={"User-Agent": USER_AGENT})
-        with urlopen(req, timeout=max(self.timeout, 45.0)) as resp, out_path.open("wb") as handle:
-            while chunk := resp.read(256 * 1024):
-                handle.write(chunk)
-        return out_path
+        return download_to_path(url, out_path, timeout=max(self.timeout, 45.0), user_agent=USER_AGENT)

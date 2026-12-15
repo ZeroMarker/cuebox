@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+- `cue analyze` and `cue import` now detect BPM automatically from kick onset flux when no BPM is supplied, and persist the refined BPM and full analysis summary (LRA, peak, tone, vocal score, audit grade, beat offset/drift) in SQLite.
+- Existing SQLite libraries are migrated automatically on open (schema version 1, WAL mode, busy timeout).
+- `cue clip` resolves remote track IDs on demand, and clip results include track ID, title, artist, source, page/preview URLs, and license note.
+- `cue import --force` re-downloads cached remote audio; otherwise existing local audio is reused.
+- MCP `music_clip` now supports `align_beat`/`bpm`, `music_analyze` accepts `bpm`, and `music_import` accepts `targets`/`force`.
+
+### Changed
+
+- Provider downloads share an atomic streaming helper that cleans up partial files on failure, and providers report the current package version in their User-Agent.
+- Variant classification is stricter to avoid false positives such as `Piano Man` being treated as a piano variant or titles containing `Mix` as remixes; `feat.` tags are stripped when canonicalizing work titles.
+
+### Fixed
+
+- `cue clip` now works directly with a remote track ID on a fresh library, matching the README example.
+
 ## 0.2.0 — 2026-12-14
 
 ### Added

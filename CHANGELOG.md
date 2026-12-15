@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-15
+
 ### Added
 
 - `cue analyze` and `cue import` now detect BPM automatically from kick onset flux when no BPM is supplied, and persist the refined BPM and full analysis summary (LRA, peak, tone, vocal score, audit grade, beat offset/drift) in SQLite.

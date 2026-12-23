@@ -155,10 +155,14 @@ class CueboxService:
         if source is not None:
             provider = self.providers[source]
             fetched = provider.search(query, limit=limit)
+            self.store.upsert_many(fetched)
+            relations = [
+                (track.id, f"{source}:{parent_id}", "remix_of")
+                for track in fetched
+                for parent_id in (track.extra.get("parent_track_ids") or [])
+            ]
+            self.store.add_relations(relations)
             for track in fetched:
-                self.store.upsert_track(track)
-                for parent_id in track.extra.get("parent_track_ids") or []:
-                    self.store.add_relation(track.id, f"{source}:{parent_id}", "remix_of")
                 if track.id not in seen and self._matches_filters(
                     track,
                     variant_type=variant_type,
@@ -188,13 +192,15 @@ class CueboxService:
             with ThreadPoolExecutor(max_workers=min(6, len(active_remotes))) as pool:
                 batches = list(pool.map(_fetch_one, active_remotes))
 
+        all_fetched: list[Track] = []
+        all_relations: list[tuple[str, str, str]] = []
         per_source_filtered: list[list[Track]] = []
         for name, fetched in batches:
+            all_fetched.extend(fetched)
             matched: list[Track] = []
             for track in fetched:
-                self.store.upsert_track(track)
                 for parent_id in track.extra.get("parent_track_ids") or []:
-                    self.store.add_relation(track.id, f"{name}:{parent_id}", "remix_of")
+                    all_relations.append((track.id, f"{name}:{parent_id}", "remix_of"))
                 if self._matches_filters(
                     track,
                     variant_type=variant_type,
@@ -207,6 +213,8 @@ class CueboxService:
                     matched.append(track)
             if matched:
                 per_source_filtered.append(matched)
+        self.store.upsert_many(all_fetched)
+        self.store.add_relations(all_relations)
 
         # Round-robin interleave across providers so multi-source search stays diverse.
         idx = 0
@@ -234,12 +242,15 @@ class CueboxService:
 
         if fetch_remote and track.source in self.providers and track.source != "local":
             provider = self.providers[track.source]
-            for variant in provider.get_remixes(track.source_id, limit=limit):
-                self.store.upsert_track(variant)
+            variants = provider.get_remixes(track.source_id, limit=limit)
+            self.store.upsert_many(variants)
+            relations: list[tuple[str, str, str]] = []
+            for variant in variants:
                 if track.source_id in (variant.extra.get("parent_track_ids") or []):
-                    self.store.add_relation(variant.id, track.id, "remix_of")
+                    relations.append((variant.id, track.id, "remix_of"))
                 elif variant.source_id in (track.extra.get("parent_track_ids") or []):
-                    self.store.add_relation(track.id, variant.id, "remix_of")
+                    relations.append((track.id, variant.id, "remix_of"))
+            self.store.add_relations(relations)
 
         return self.store.get_versions(track.id)[:limit]
 
@@ -250,22 +261,21 @@ class CueboxService:
 
         if fetch_remote and track.source in self.providers and track.source != "local":
             provider = self.providers[track.source]
-            for rel in provider.get_related(track.source_id, limit=limit):
-                self.store.upsert_track(rel)
-                self.store.add_relation(track.id, rel.id, "related")
+            related = provider.get_related(track.source_id, limit=limit)
+            self.store.upsert_many(related)
+            self.store.add_relations([(track.id, rel.id, "related") for rel in related])
 
         return self.store.get_related(track.id)[:limit]
 
     def import_local(self, path: Path | str, license_note: str | None = None, analyze: bool = False) -> list[Track]:
         target = Path(path).resolve()
         tracks = self.local_provider.scan_path(target, license_note=license_note)
-        imported: list[Track] = []
-        for track in tracks:
-            if analyze and track.local_path:
-                stats = analyze_audio(track.local_path, bpm=track.bpm)
-                self._apply_analysis(track, stats)
-            imported.append(self.store.upsert_track(track))
-        return imported
+        if analyze:
+            for track in tracks:
+                if track.local_path:
+                    stats = analyze_audio(track.local_path, bpm=track.bpm)
+                    self._apply_analysis(track, stats)
+        return self.store.upsert_many(tracks)
 
     def import_track(self, track_id: str, analyze: bool = True, force: bool = False) -> Track:
         track = self._resolve_track(track_id)

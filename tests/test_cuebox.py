@@ -228,6 +228,7 @@ class CueboxTestCase(unittest.TestCase):
             self.assertIn("align_beat", clip_props)
             self.assertIn("bpm", clip_props)
             self.assertIn("bpm", tools["music_analyze"]["inputSchema"]["properties"])
+            self.assertIn("targets", tools["music_analyze"]["inputSchema"]["properties"])
             self.assertIn("targets", tools["music_import"]["inputSchema"]["properties"])
 
             analyze_resp = handle_request(service, {
@@ -237,6 +238,22 @@ class CueboxTestCase(unittest.TestCase):
             self.assertFalse(analyze_resp["result"]["isError"])
             analyzed = json.loads(analyze_resp["result"]["content"][0]["text"])
             self.assertAlmostEqual(analyzed["detected_bpm"], 120.0, delta=1.5)
+
+            batch_analyze_resp = handle_request(service, {
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": {"name": "music_analyze", "arguments": {"targets": [str(wav), str(wav2)]}},
+            })
+            self.assertFalse(batch_analyze_resp["result"]["isError"])
+            batch_analyzed = json.loads(batch_analyze_resp["result"]["content"][0]["text"])
+            self.assertEqual(len(batch_analyzed), 2)
+            self.assertAlmostEqual(batch_analyzed[0]["detected_bpm"], 120.0, delta=1.5)
+            self.assertAlmostEqual(batch_analyzed[1]["detected_bpm"], 100.0, delta=1.5)
+
+            empty_analyze_resp = handle_request(service, {
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": {"name": "music_analyze", "arguments": {}},
+            })
+            self.assertTrue(empty_analyze_resp["result"]["isError"])
 
             out = root / "mcp_aligned.wav"
             clip_resp = handle_request(service, {
@@ -259,6 +276,24 @@ class CueboxTestCase(unittest.TestCase):
             self.assertFalse(import_resp["result"]["isError"])
             imported = json.loads(import_resp["result"]["content"][0]["text"])
             self.assertEqual(len(imported), 2)
+
+    def test_store_batch_upsert_and_relations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LineageStore(db_path=Path(tmp) / "batch.db")
+            tracks = [
+                Track(id=f"local:t{i}", source="local", source_id=f"t{i}", title=f"Batch {i}", artist="A")
+                for i in range(10)
+            ]
+            with patch.object(store, "_connect", wraps=store._connect) as mock_connect:
+                saved = store.upsert_many(tracks)
+                self.assertEqual(len(saved), 10)
+                self.assertEqual(mock_connect.call_count, 1)
+
+                store.add_relations([(f"local:t{i}", "local:t0", "related") for i in range(1, 5)])
+                self.assertEqual(mock_connect.call_count, 2)
+
+            related = store.get_related("local:t0")
+            self.assertEqual({t.id for t in related}, {"local:t1", "local:t2", "local:t3", "local:t4"})
 
     def test_store_versions_and_local_import_and_clip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

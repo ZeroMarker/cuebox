@@ -5,6 +5,7 @@ from __future__ import annotations
 from array import array
 import json
 import math
+from operator import mul
 from pathlib import Path
 import re
 import subprocess
@@ -13,6 +14,15 @@ from typing import Any
 LUFS_RE = re.compile(r"^\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.M)
 LRA_RE = re.compile(r"^\s*LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.M)
 PEAK_RE = re.compile(r"^\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.M)
+
+_SUMPROD = getattr(math, "sumprod", None)
+
+
+def _dot(a: Any, b: Any) -> float:
+    """Fast dot product using C-level math.sumprod (Python 3.12+) with stdlib fallback."""
+    if _SUMPROD is not None:
+        return float(_SUMPROD(a, b))
+    return float(sum(map(mul, a, b)))
 
 
 def probe_audio(path: Path | str) -> dict[str, Any]:
@@ -56,10 +66,8 @@ def _rms_db(samples: array, start: int, end: int) -> float:
     n = end - start
     if n <= 0:
         return -90.0
-    s = 0.0
-    for i in range(start, end):
-        v = samples[i]
-        s += v * v
+    chunk = samples if (start == 0 and end == len(samples)) else memoryview(samples)[start:end]
+    s = _dot(chunk, chunk)
     rms = math.sqrt(s / n) / 32768.0
     if rms <= 1e-9:
         return -90.0
@@ -79,11 +87,12 @@ def _hook_from_samples(samples: array, sr: int, window_seconds: float = 15.0) ->
         return 0.0, 0.0
 
     win = max(1, min(int(round(window_seconds)), total_seconds))
+    mv = memoryview(samples)
+    inv_sr = 1.0 / sr
     energies: list[float] = []
     for sec in range(total_seconds):
-        chunk = samples[sec * sr : (sec + 1) * sr]
-        energy = sum(x * x for x in chunk) / len(chunk)
-        energies.append(math.sqrt(energy))
+        chunk = mv[sec * sr : (sec + 1) * sr]
+        energies.append(math.sqrt(_dot(chunk, chunk) * inv_sr))
 
     if total_seconds <= win:
         return 0.0, float(total_seconds)
@@ -107,17 +116,33 @@ def _compute_onset_flux(samples: array, sr: int, max_sec: float | None = None) -
     n_frames = max_samples // hop
     if n_frames < 100:
         return [], hop / sr
-    env: list[float] = []
+    mv = memoryview(samples)
+    inv_hop = 1.0 / hop
+    env: list[float] = [0.0] * n_frames
     for i in range(n_frames):
         st = i * hop
-        en = st + hop
-        s = 0.0
-        for j in range(st, en):
-            v = samples[j]
-            s += v * v
-        env.append(math.sqrt(s / hop))
+        chunk = mv[st : st + hop]
+        env[i] = math.sqrt(_dot(chunk, chunk) * inv_hop)
     flux = [0.0] + [max(0.0, env[i] - env[i - 1]) for i in range(1, n_frames)]
     return flux, hop / sr
+
+
+def _fold_nonzero_phase(
+    nonzero: list[tuple[float, float]],
+    bpm: float,
+) -> tuple[float, float]:
+    """Fold pre-filtered (time_sec, flux_val) pairs onto one beat, returning (offset_sec, sharpness)."""
+    spb = 60.0 / bpm
+    bins = max(20, int(round(spb / 0.01)))
+    folded = [0.0] * bins
+    scale = bins / spb
+    for t, v in nonzero:
+        b = int((t % spb) * scale) % bins
+        folded[b] += v
+    mean_v = sum(folded) / bins
+    best_bin = max(range(bins), key=lambda b: folded[b])
+    sharpness = (folded[best_bin] / mean_v) if mean_v > 1e-9 else 0.0
+    return round((best_bin / bins) * spb, 3), sharpness
 
 
 def _fold_beat_phase(
@@ -128,19 +153,10 @@ def _fold_beat_phase(
     end_idx: int | None = None,
 ) -> tuple[float, float]:
     """Fold flux[start_idx:end_idx] onto one beat (anchored at t=0), returning (offset_sec, sharpness)."""
-    spb = 60.0 / bpm
-    bins = max(20, int(round(spb / 0.01)))
-    folded = [0.0] * bins
     hi = len(flux) if end_idx is None else min(len(flux), end_idx)
     lo = max(0, start_idx)
-    for i in range(lo, hi):
-        t = i * hop_sec
-        b = int(((t % spb) / spb) * bins) % bins
-        folded[b] += flux[i]
-    mean_v = sum(folded) / bins
-    best_bin = max(range(bins), key=lambda b: folded[b])
-    sharpness = (folded[best_bin] / mean_v) if mean_v > 1e-9 else 0.0
-    return round((best_bin / bins) * spb, 3), sharpness
+    nonzero = [(i * hop_sec, v) for i in range(lo, hi) if (v := flux[i]) > 0.0]
+    return _fold_nonzero_phase(nonzero, bpm)
 
 
 def _refine_bpm_from_flux(
@@ -152,7 +168,10 @@ def _refine_bpm_from_flux(
     """Scan [bpm-radius, bpm+radius] in 0.1 BPM steps on kick flux to catch inaccurate BPM."""
     if not flux or bpm <= 30.0 or bpm >= 260.0:
         return bpm, 0.0, 0.0
-    _, orig_sharp = _fold_beat_phase(flux, hop_sec, bpm)
+    nonzero = [(i * hop_sec, v) for i, v in enumerate(flux) if v > 0.0]
+    if not nonzero:
+        return bpm, 0.0, 0.0
+    _, orig_sharp = _fold_nonzero_phase(nonzero, bpm)
     steps = max(1, int(round(radius * 10)))
     candidates = [round(bpm + d * 0.1, 1) for d in range(-steps, steps + 1)]
     int_bpm = float(round(bpm))
@@ -165,7 +184,7 @@ def _refine_bpm_from_flux(
     for cand in candidates:
         if cand <= 30.0 or cand >= 260.0:
             continue
-        _, sh = _fold_beat_phase(flux, hop_sec, cand)
+        _, sh = _fold_nonzero_phase(nonzero, cand)
         if cand == int_bpm:
             int_sharp = sh
         if sh > best_sharp:
@@ -196,24 +215,24 @@ def _estimate_bpm_from_flux(
     max_lag = min(n - 1, int(round(60.0 / (min_bpm * hop_sec))))
     if min_lag >= max_lag:
         return None
-    total_energy = sum(v * v for v in flux)
+
+    prefix_sq = [0.0] * (n + 1)
+    acc = 0.0
+    for i, v in enumerate(flux):
+        acc += v * v
+        prefix_sq[i + 1] = acc
+    total_energy = acc
     if total_energy <= 1e-9:
         return None
 
     scored: list[tuple[float, int]] = []
     for lag in range(min_lag, max_lag + 1):
-        num = 0.0
-        e1 = 0.0
-        e2 = 0.0
         limit = n - lag
-        for i in range(limit):
-            a = flux[i]
-            b = flux[i + lag]
-            num += a * b
-            e1 += a * a
-            e2 += b * b
+        e1 = prefix_sq[limit]
+        e2 = total_energy - prefix_sq[lag]
         if e1 <= 1e-9 or e2 <= 1e-9:
             continue
+        num = _dot(flux[:limit], flux[lag:])
         corr = num / math.sqrt(e1 * e2)
         scored.append((corr, lag))
     if not scored:

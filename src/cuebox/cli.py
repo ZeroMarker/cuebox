@@ -142,12 +142,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_src = sub.add_parser("sources", help="List available music providers/sources")
     p_src.add_argument("--json", action="store_true", dest="cmd_json")
 
+    p_led = sub.add_parser("ledger", help="Project BGM deduplication, blacklist, and BPM stats ledger", add_help=False)
+    p_led.add_argument("ledger_args", nargs=argparse.REMAINDER)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "ledger":
+        from .ledger import main as ledger_main
+
+        return int(ledger_main(raw_argv[1:]))
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     as_json = bool(args.json or getattr(args, "cmd_json", False))
     service = CueboxService(db_path=args.db, media_dir=args.media_dir)
 

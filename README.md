@@ -71,7 +71,7 @@ Exposed tools:
 - `music_related` — discover related tracks
 - `music_preview` — return stream/page URLs and metadata
 - `music_import` — download remote track(s) or scan local files into SQLite (supports `target`/`targets` and `force`)
-- `music_analyze` — measure duration, LUFS, peak, hook window, tone, vocals, beat timing, and audit grade (optional `bpm` override)
+- `music_analyze` — measure duration, LUFS, peak, hook window, tone, vocals, beat timing, and audit grade (supports `target`/`targets` and optional `bpm` override)
 - `music_clip` — FFmpeg trim/loop/fade/LUFS export with hook-window start and `align_beat`/`bpm` support
 
 ## Development

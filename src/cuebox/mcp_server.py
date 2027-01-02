@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
@@ -72,7 +73,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "music_import",
-        "description": "Import a remote track ID (downloads audio) or local file/directory into the SQLite library.",
+        "description": "Import one or more remote track IDs (downloads audio) or local files/directories into the SQLite library in parallel.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -80,7 +81,7 @@ TOOLS: list[dict[str, Any]] = [
                 "targets": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Multiple track IDs or local paths; combined with target when both are supplied",
+                    "description": "Multiple track IDs or local paths (processed in parallel); combined with target when both are supplied",
                 },
                 "license_note": {"type": "string"},
                 "analyze": {"type": "boolean", "default": True},
@@ -90,15 +91,19 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "music_analyze",
-        "description": "Analyze duration, integrated LUFS, true peak, hook window, vocals, tone, beat timing, and audit grade of a track or file.",
+        "description": "Analyze duration, integrated LUFS, true peak, hook window, vocals, tone, beat timing, and audit grade of one or more tracks or files.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "Imported track ID or local audio file path"},
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Multiple track IDs or local audio file paths (analyzed in parallel); combined with target when both are supplied",
+                },
                 "hook_seconds": {"type": "number", "default": 15.0},
                 "bpm": {"type": "number", "description": "Optional BPM override for beat-phase and drift analysis"},
             },
-            "required": ["target"],
         },
     },
     {
@@ -166,29 +171,52 @@ def dispatch_tool(service: CueboxService, name: str, args: dict[str, Any]) -> An
     if name == "music_import":
         targets: list[str] = []
         if args.get("target"):
-            targets.append(args["target"])
+            targets.append(str(args["target"]))
         if args.get("targets"):
             targets.extend(str(t) for t in args["targets"])
         if not targets:
             raise ValueError("music_import requires 'target' or 'targets'")
         analyze = bool(args.get("analyze", True))
         force = bool(args.get("force", False))
-        results: list[dict[str, Any]] = []
-        for target in targets:
+        license_note = args.get("license_note")
+
+        def _import_one(target: str) -> list[dict[str, Any]]:
             if Path(target).exists():
-                tracks = service.import_local(target, license_note=args.get("license_note"), analyze=analyze)
-                results.extend(t.to_dict() for t in tracks)
-            else:
-                results.append(service.import_track(target, analyze=analyze, force=force).to_dict())
+                tracks = service.import_local(target, license_note=license_note, analyze=analyze)
+                return [t.to_dict() for t in tracks]
+            return [service.import_track(target, analyze=analyze, force=force).to_dict()]
+
+        if len(targets) == 1:
+            results = _import_one(targets[0])
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                batches = list(pool.map(_import_one, targets))
+            results = [item for batch in batches for item in batch]
         if args.get("target") and not args.get("targets") and len(results) == 1:
             return results[0]
         return results
     if name == "music_analyze":
-        return service.analyze(
-            args["target"],
-            hook_seconds=float(args.get("hook_seconds", 15.0)),
-            bpm=args.get("bpm"),
-        )
+        targets = []
+        if args.get("target"):
+            targets.append(str(args["target"]))
+        if args.get("targets"):
+            targets.extend(str(t) for t in args["targets"])
+        if not targets:
+            raise ValueError("music_analyze requires 'target' or 'targets'")
+        hook_seconds = float(args.get("hook_seconds", 15.0))
+        bpm = args.get("bpm")
+
+        def _analyze_one(target: str) -> dict[str, Any]:
+            return service.analyze(target, hook_seconds=hook_seconds, bpm=bpm)
+
+        if len(targets) == 1:
+            results = [_analyze_one(targets[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                results = list(pool.map(_analyze_one, targets))
+        if args.get("target") and not args.get("targets") and len(results) == 1:
+            return results[0]
+        return results
     if name == "music_clip":
         return service.clip(
             target=args["target"],

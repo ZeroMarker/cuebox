@@ -138,94 +138,111 @@ class LineageStore:
             extra=json.loads(row["extra_json"] or "{}"),
         )
 
-    def upsert_track(self, track: Track) -> Track:
+    def _upsert_track_in_tx(self, conn: sqlite3.Connection, track: Track) -> Track:
         if not track.work_id:
             work_id, canonical = make_work_id(track.title)
             track.work_id = work_id
         else:
             _, canonical = make_work_id(track.title)
 
-        with self._connect() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO works (id, canonical_title, original_artist) VALUES (?, ?, ?)",
-                (track.work_id, canonical, track.artist if track.variant_type == "original" else None),
-            )
-            conn.execute(
-                """
-                INSERT INTO tracks (
-                    id, work_id, source, source_id, title, artist, variant_type,
-                    duration, bpm, musical_key, mood_json, vocals,
-                    hook_start, hook_end, lufs, lra, peak_dbfs, tone, vocal_score,
-                    audit_grade, beat_offset_sec, beat_drift_sec,
-                    preview_url, page_url, local_path, license_note, extra_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(id) DO UPDATE SET
-                    work_id = excluded.work_id,
-                    title = excluded.title,
-                    artist = excluded.artist,
-                    variant_type = excluded.variant_type,
-                    duration = COALESCE(excluded.duration, tracks.duration),
-                    bpm = COALESCE(excluded.bpm, tracks.bpm),
-                    musical_key = COALESCE(excluded.musical_key, tracks.musical_key),
-                    mood_json = CASE WHEN excluded.mood_json != '[]' THEN excluded.mood_json ELSE tracks.mood_json END,
-                    vocals = COALESCE(excluded.vocals, tracks.vocals),
-                    hook_start = COALESCE(excluded.hook_start, tracks.hook_start),
-                    hook_end = COALESCE(excluded.hook_end, tracks.hook_end),
-                    lufs = COALESCE(excluded.lufs, tracks.lufs),
-                    lra = COALESCE(excluded.lra, tracks.lra),
-                    peak_dbfs = COALESCE(excluded.peak_dbfs, tracks.peak_dbfs),
-                    tone = COALESCE(excluded.tone, tracks.tone),
-                    vocal_score = COALESCE(excluded.vocal_score, tracks.vocal_score),
-                    audit_grade = COALESCE(excluded.audit_grade, tracks.audit_grade),
-                    beat_offset_sec = COALESCE(excluded.beat_offset_sec, tracks.beat_offset_sec),
-                    beat_drift_sec = COALESCE(excluded.beat_drift_sec, tracks.beat_drift_sec),
-                    preview_url = COALESCE(excluded.preview_url, tracks.preview_url),
-                    page_url = COALESCE(excluded.page_url, tracks.page_url),
-                    local_path = COALESCE(excluded.local_path, tracks.local_path),
-                    license_note = COALESCE(excluded.license_note, tracks.license_note),
-                    extra_json = CASE WHEN excluded.extra_json != '{}' THEN excluded.extra_json ELSE tracks.extra_json END,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (
-                    track.id,
-                    track.work_id,
-                    track.source,
-                    track.source_id,
-                    track.title,
-                    track.artist,
-                    track.variant_type,
-                    track.duration,
-                    track.bpm,
-                    track.musical_key,
-                    json.dumps(track.mood),
-                    None if track.vocals is None else int(track.vocals),
-                    track.hook_start,
-                    track.hook_end,
-                    track.lufs,
-                    track.lra,
-                    track.peak_dbfs,
-                    track.tone,
-                    track.vocal_score,
-                    track.audit_grade,
-                    track.beat_offset_sec,
-                    track.beat_drift_sec,
-                    track.preview_url,
-                    track.page_url,
-                    track.local_path,
-                    track.license_note,
-                    json.dumps(track.extra),
-                ),
-            )
+        conn.execute(
+            "INSERT OR IGNORE INTO works (id, canonical_title, original_artist) VALUES (?, ?, ?)",
+            (track.work_id, canonical, track.artist if track.variant_type == "original" else None),
+        )
+        conn.execute(
+            """
+            INSERT INTO tracks (
+                id, work_id, source, source_id, title, artist, variant_type,
+                duration, bpm, musical_key, mood_json, vocals,
+                hook_start, hook_end, lufs, lra, peak_dbfs, tone, vocal_score,
+                audit_grade, beat_offset_sec, beat_drift_sec,
+                preview_url, page_url, local_path, license_note, extra_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(id) DO UPDATE SET
+                work_id = excluded.work_id,
+                title = excluded.title,
+                artist = excluded.artist,
+                variant_type = excluded.variant_type,
+                duration = COALESCE(excluded.duration, tracks.duration),
+                bpm = COALESCE(excluded.bpm, tracks.bpm),
+                musical_key = COALESCE(excluded.musical_key, tracks.musical_key),
+                mood_json = CASE WHEN excluded.mood_json != '[]' THEN excluded.mood_json ELSE tracks.mood_json END,
+                vocals = COALESCE(excluded.vocals, tracks.vocals),
+                hook_start = COALESCE(excluded.hook_start, tracks.hook_start),
+                hook_end = COALESCE(excluded.hook_end, tracks.hook_end),
+                lufs = COALESCE(excluded.lufs, tracks.lufs),
+                lra = COALESCE(excluded.lra, tracks.lra),
+                peak_dbfs = COALESCE(excluded.peak_dbfs, tracks.peak_dbfs),
+                tone = COALESCE(excluded.tone, tracks.tone),
+                vocal_score = COALESCE(excluded.vocal_score, tracks.vocal_score),
+                audit_grade = COALESCE(excluded.audit_grade, tracks.audit_grade),
+                beat_offset_sec = COALESCE(excluded.beat_offset_sec, tracks.beat_offset_sec),
+                beat_drift_sec = COALESCE(excluded.beat_drift_sec, tracks.beat_drift_sec),
+                preview_url = COALESCE(excluded.preview_url, tracks.preview_url),
+                page_url = COALESCE(excluded.page_url, tracks.page_url),
+                local_path = COALESCE(excluded.local_path, tracks.local_path),
+                license_note = COALESCE(excluded.license_note, tracks.license_note),
+                extra_json = CASE WHEN excluded.extra_json != '{}' THEN excluded.extra_json ELSE tracks.extra_json END,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (
+                track.id,
+                track.work_id,
+                track.source,
+                track.source_id,
+                track.title,
+                track.artist,
+                track.variant_type,
+                track.duration,
+                track.bpm,
+                track.musical_key,
+                json.dumps(track.mood),
+                None if track.vocals is None else int(track.vocals),
+                track.hook_start,
+                track.hook_end,
+                track.lufs,
+                track.lra,
+                track.peak_dbfs,
+                track.tone,
+                track.vocal_score,
+                track.audit_grade,
+                track.beat_offset_sec,
+                track.beat_drift_sec,
+                track.preview_url,
+                track.page_url,
+                track.local_path,
+                track.license_note,
+                json.dumps(track.extra),
+            ),
+        )
         return track
 
+    def upsert_track(self, track: Track) -> Track:
+        with self._connect() as conn:
+            return self._upsert_track_in_tx(conn, track)
+
     def upsert_many(self, tracks: Iterable[Track]) -> list[Track]:
-        return [self.upsert_track(t) for t in tracks]
+        batch = list(tracks)
+        if not batch:
+            return []
+        with self._connect() as conn:
+            return [self._upsert_track_in_tx(conn, t) for t in batch]
 
     def add_relation(self, from_track_id: str, to_track_id: str, relation_type: str) -> None:
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO track_relations (from_track_id, to_track_id, relation_type) VALUES (?, ?, ?)",
                 (from_track_id, to_track_id, relation_type),
+            )
+
+    def add_relations(self, relations: Iterable[tuple[str, str, str]]) -> None:
+        batch = list(relations)
+        if not batch:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO track_relations (from_track_id, to_track_id, relation_type) VALUES (?, ?, ?)",
+                batch,
             )
 
     def get_track(self, track_id: str) -> Track | None:
